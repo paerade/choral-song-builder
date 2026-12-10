@@ -8,8 +8,8 @@ from unittest.mock import patch
 from choral_builder import harmony, model
 from choral_builder.harmony import generate, next_alternative
 from choral_builder.model import (
-    Event, Project, PPQ, VOICES, chord_reach, default_chords, extend_chords,
-    load_project, save_project,
+    Event, Project, PPQ, VOICES, chord_reach, default_chords, delete_slot, extend_chords,
+    insert_slot, load_project, phrase_starts, save_project, sections, validate_project,
 )
 
 
@@ -209,6 +209,112 @@ class GridAndRevisionTests(unittest.TestCase):
         self.assertEqual(reopened.variants["Outdated"].source, "0" * 64)
         example = load_project(Path(model.__file__).with_name("data") / "morning_response.choral.json")
         self.assertEqual({v.source for v in example.variants.values()}, {example.fingerprint()})
+
+
+class EditingTests(unittest.TestCase):
+    def score(self):
+        project = Project(name="Edit")
+        project.tracks["S"] = [Event(PPQ, 60 + i) for i in range(4)]
+        project.tracks["B"] = [Event(2 * PPQ, 48), Event(2 * PPQ, 43)]
+        project.chords = {0: "I", 2 * PPQ: "V"}
+        project.phrases = [0, 2 * PPQ]
+        project.refrain = 3 * PPQ
+        project.fermatas = {PPQ: 1.5, 3 * PPQ: 2.0}
+        return project
+
+    def shape(self, project, voice):
+        return [(e.duration, e.pitch, e.rest) for e in project.tracks[voice]]
+
+    def test_insert_makes_the_same_room_in_every_voice(self):
+        project = self.score()
+        insert_slot(project, "S", 1, PPQ // 2)  # Inside the bass's first half note.
+        self.assertEqual(self.shape(project, "S"),
+                         [(96, 60, False), (48, None, False), (96, 61, False), (96, 62, False), (96, 63, False)])
+        self.assertEqual(self.shape(project, "B"), [(240, 48, False), (192, 43, False)])
+        self.assertEqual(project.chords, {0: "I", 240: "V"})
+        self.assertEqual((project.phrases, project.refrain), ([0, 240], 336))
+        self.assertEqual(project.fermatas, {144: 1.5, 336: 2.0})  # Each stays with its note.
+        validate_project(project)
+
+        project = self.score()
+        insert_slot(project, "S", 2, PPQ, rest=True)  # Where the bass starts its second note.
+        self.assertEqual(self.shape(project, "S")[2], (96, None, True))
+        self.assertEqual(self.shape(project, "B"), [(192, 48, False), (96, None, False), (192, 43, False)])
+        self.assertEqual((project.chords, project.phrases, project.refrain),
+                         ({0: "I", 288: "V"}, [0, 288], 384))
+        validate_project(project)
+
+    def test_insert_before_the_first_note_leaves_the_opening_marks_in_place(self):
+        project = self.score()
+        insert_slot(project, "S", 0, PPQ)
+        self.assertEqual(self.shape(project, "B")[0], (96, None, False))
+        self.assertEqual((project.chords, project.phrases), ({0: "I", 288: "V"}, [0, 288]))
+        self.assertEqual(project.fermatas, {192: 1.5, 384: 2.0})
+        validate_project(project)
+
+    def test_delete_removes_the_time_from_every_voice(self):
+        project = self.score()
+        delete_slot(project, "S", 1)
+        self.assertEqual(self.shape(project, "S"), [(96, 60, False), (96, 62, False), (96, 63, False)])
+        self.assertEqual(self.shape(project, "B"), [(96, 48, False), (192, 43, False)])
+        self.assertEqual((project.chords, project.phrases, project.refrain),
+                         ({0: "I", 96: "V"}, [0, 96], 192))
+        self.assertEqual(project.fermatas, {192: 2.0})  # The deleted note takes its fermata along.
+        validate_project(project)
+        for _ in range(3):
+            delete_slot(project, "S", 0)
+        self.assertEqual((project.tracks["S"], project.tracks["B"], project.length), ([], [], 0))
+        self.assertEqual((project.chords, project.phrases, project.refrain, project.fermatas),
+                         ({0: "I"}, [0], None, {}))
+        validate_project(project)
+
+    def test_delete_mends_a_tie_left_without_its_note(self):
+        project = Project(name="Tie")
+        project.tracks["S"] = [Event(PPQ, 60), Event(PPQ, 60, tie=True), Event(PPQ, 62)]
+        delete_slot(project, "S", 0)
+        self.assertEqual([(e.pitch, e.tie) for e in project.tracks["S"]], [(60, False), (62, False)])
+
+    def test_insert_inside_a_tie_keeps_the_pitch_of_what_follows(self):
+        project = Project(name="Tie")
+        project.tracks["S"] = [Event(PPQ, 60), Event(PPQ, 60, tie=True)]
+        project.tracks["B"] = [Event(PPQ, 48), Event(PPQ, 48, tie=True)]
+        insert_slot(project, "S", 1, PPQ)
+        for voice, pitch in (("S", 60), ("B", 48)):
+            self.assertEqual([(e.pitch, e.tie) for e in project.tracks[voice]],
+                             [(pitch, False), (None, False), (pitch, False)])
+        validate_project(project)
+
+    def test_sections_and_implied_phrase_starts(self):
+        project = self.score()
+        self.assertEqual(sections(project),
+                         {"introduction": None, "stanza": (0, 288), "refrain": (288, 384)})
+        project.intro_end = PPQ
+        self.assertEqual(sections(project),
+                         {"introduction": (0, 96), "stanza": (96, 288), "refrain": (288, 384)})
+        self.assertEqual(phrase_starts(project), [0, 96, 192, 288])
+        project.refrain = PPQ  # A refrain cannot begin before the stanza does.
+        with self.assertRaises(ValueError):
+            validate_project(project)
+
+    def test_introduction_and_fermatas_survive_saving(self):
+        project = self.score()
+        project.intro_end = PPQ
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "marks.json"
+            save_project(project, path)
+            reopened = load_project(path)
+        self.assertEqual((reopened.intro_end, reopened.fermatas), (PPQ, {PPQ: 1.5, 3 * PPQ: 2.0}))
+        self.assertEqual(reopened.fingerprint(), project.fingerprint())
+        for tick, factor in ((PPQ, 5.0), (PPQ, 1.0), (40 * PPQ, 1.5)):
+            project.fermatas = {tick: factor}
+            with self.assertRaises(ValueError):
+                validate_project(project)
+
+    def test_marks_do_not_start_a_new_revision(self):
+        project = self.score()
+        revision = project.fingerprint()
+        project.intro_end, project.fermatas = PPQ, {0: 3.0}
+        self.assertEqual(project.fingerprint(), revision)
 
 
 if __name__ == "__main__":

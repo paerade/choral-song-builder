@@ -12,28 +12,14 @@ from copy import deepcopy
 from dataclasses import dataclass
 from itertools import combinations, product
 
-from .model import PPQ, VOICES, Variant, default_chords, location, parse_pitch
+from .model import PPQ, VOICES, Variant, default_chords, location
+from .theory import PRIMARY, RANGES, leading_tone, triads
 
 
-# Concert pitch MIDI ranges, soprano through bass. These are design choices
-# for a moderately sized choir, not universal vocal limits.
-RANGES = ((60, 81), (55, 74), (48, 67), (40, 60))
 PAIRS = tuple(combinations(range(4), 2))
 BEAM_WIDTH = 36
 ALTERNATIVE_LIMIT = 12
 SILENT = -1
-
-
-def _chord_table(project):
-    tonic = parse_pitch(project.tonic + '4') % 12
-    if project.mode not in ('major', 'minor'):
-        raise ValueError('Choose a major or minor key before harmonizing.')
-    if project.mode == 'major':
-        intervals = {'I': (0, 4, 7), 'IV': (5, 9, 0), 'V': (7, 11, 2)}
-    else:
-        intervals = {'i': (0, 3, 7), 'iv': (5, 8, 0), 'V': (7, 11, 2)}
-    return {name: tuple((tonic + step) % 12 for step in notes)
-            for name, notes in intervals.items()}
 
 
 def _prepare_tracks(project):
@@ -43,7 +29,7 @@ def _prepare_tracks(project):
     template = tracks[project.melody]
     length = sum(note.duration for note in template)
     starts = {}
-    for part, (low, high) in zip(VOICES, RANGES):
+    for part in VOICES:
         if not tracks.get(part):
             tracks[part] = deepcopy(template)
             for note in tracks[part]:
@@ -66,9 +52,10 @@ def _prepare_tracks(project):
                 group = []
                 group_pitch = None
             if note.pitch is not None:
-                if not isinstance(note.pitch, int) or not low <= note.pitch <= high:
-                    raise ValueError(f'{where}: the fixed pitch is outside the {part} range '
-                                     f'(MIDI {low}–{high}). Edit its octave or choose another voice.')
+                # An entered pitch outside the voice's range is the user's call;
+                # audit.range_findings reports it and the window asks first.
+                if not isinstance(note.pitch, int):
+                    raise ValueError(f'{where}: the pitch must be a whole MIDI number.')
                 if group_pitch is not None and note.pitch != group_pitch:
                     raise ValueError(f'{where}: tied notes have different pitches. '
                                      'Correct the pitch or remove the tie.')
@@ -151,8 +138,10 @@ class Frame:
     choices: dict
 
 
-def _positions(notes, pcs, ornament, melody_voice, dominant):
+def _positions(notes, pcs, ornament, melody_voice, leading):
     root, third, fifth = pcs
+    # A diminished triad doubles its third; the others double the root.
+    doubled = third if (fifth - root) % 12 == 6 else root
     possibilities = []
     is_decoration = False
     for j, (note, (low, high)) in enumerate(zip(notes, RANGES)):
@@ -182,9 +171,9 @@ def _positions(notes, pcs, ornament, melody_voice, dominant):
         if len(sounding) >= 3:
             cost += 2.2 * (third not in heard) + 2.8 * (fifth not in heard)
         if len(sounding) == 4:
-            cost += .7 * (sum(p % 12 == root for p in pitches) < 2)
-        if dominant:
-            cost += 2.4 * max(0, sum(p % 12 == third for p in sounding) - 1)
+            cost += .7 * (sum(p % 12 == doubled for p in pitches) < 2)
+        # The leading tone wants to rise to the tonic, and two cannot both do it.
+        cost += 2.4 * max(0, sum(p % 12 == leading for p in sounding) - 1)
         if is_decoration:
             cost += .25
         for p, (low, high) in zip(pitches, RANGES):
@@ -200,6 +189,9 @@ def _positions(notes, pcs, ornament, melody_voice, dominant):
 
 def _frames(project, tracks, starts, length, table, spans):
     melody_voice = VOICES.index(project.melody)
+    leading = leading_tone(project)
+    # Unpinned points choose among the primary triads; a pin may name any triad.
+    auto = PRIMARY[project.mode]
     ornaments = _ornaments(project, tracks, starts)
     change_ticks = sorted(spans)
     ends = set(project.phrases or []) | {length}
@@ -214,8 +206,8 @@ def _frames(project, tracks, starts, length, table, spans):
         hold = tuple(j for j, (part, i) in enumerate(zip(VOICES, indices))
                      if starts[part][i] != tick or notes[j].tie)
         ornament = ornaments.get(indices[melody_voice])
-        labels = (spans[span_tick],) if spans[span_tick] else table
-        choices = {chord: _positions(notes, table[chord], ornament, melody_voice, chord == 'V')
+        labels = (spans[span_tick],) if spans[span_tick] else auto
+        choices = {chord: _positions(notes, table[chord], ornament, melody_voice, leading)
                    for chord in labels}
         if not any(choices.values()):
             raise ValueError(f'{location(project, tick)}: the fixed notes and ranges do not fit '
@@ -298,7 +290,7 @@ def _search(project, frames, leading, excluded, compare_chords):
                 for pitches, position_cost in transitions[held]:
                     motion = 0. if step == 0 else _motion(
                         previous.pitches, pitches, leading,
-                        previous.chord == 'V' and chord in ('I', 'i'))
+                        previous.chord in ('V', 'vii°') and chord in ('I', 'i'))
                     if motion is None:
                         continue
                     score = previous.score + chord_cost + position_cost + motion
@@ -345,9 +337,9 @@ class _Ranking:
     """
 
     def __init__(self, project, fixed_chords=None):
-        table = _chord_table(project)
+        table = triads(project)
         self.project = project
-        self.leading = table['V'][1]
+        self.leading = leading_tone(project)
         self.prepared, starts, length = _prepare_tracks(project)
         spans = _span_map(project, fixed_chords, length, table)
         self.frames = _frames(project, self.prepared, starts, length, table, spans)

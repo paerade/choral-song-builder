@@ -7,12 +7,14 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import Qt, QSignalBlocker, QThread, Signal
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
     QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget,
 )
 
+from .audit import describe, range_findings
+from .checks import ChecksDialog
 from .editor import Editor
 from .harmony import generate, next_alternative
 from .model import Project, load_project, location, note_name, parse_pitch, save_project
@@ -51,6 +53,22 @@ QStatusBar { color: #405750; }
 """
 
 
+def light_palette():
+    """One light palette for every widget, whichever colour scheme Windows is using."""
+    palette = QPalette(QColor("#ffffff"), QColor("#f5f5f1"))
+    roles = QPalette.ColorRole
+    for role, colour in (
+        (roles.WindowText, "#202d33"), (roles.Text, "#202d33"), (roles.ButtonText, "#202d33"),
+        (roles.Base, "#ffffff"), (roles.AlternateBase, "#f0f4f1"), (roles.PlaceholderText, "#74827c"),
+        (roles.ToolTipBase, "#1e3630"), (roles.ToolTipText, "#ffffff"),
+        (roles.Highlight, "#266453"), (roles.HighlightedText, "#ffffff"), (roles.Link, "#176856"),
+    ):
+        palette.setColor(role, QColor(colour))
+    for role in (roles.WindowText, roles.Text, roles.ButtonText):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#74827c"))
+    return palette
+
+
 class HarmonyJob(QThread):
     ready = Signal(object)
     failed = Signal(str)
@@ -85,6 +103,8 @@ class MainWindow(QMainWindow):
         self.candidate = None
         self.job = None
         self.current = None
+        self.checks = None
+        self.range_accepted = set()
         self.project = Project("Untitled")
         self.last_dir = Path.home() / "Documents"
         if not self.last_dir.is_dir():
@@ -183,7 +203,10 @@ class MainWindow(QMainWindow):
         self.revise = self.btn("Edit selected pitch…", self.edit_voicing_pitch,
                                "Change a generated pitch in a new editable suggestion")
         self.keep = self.btn("Save named version…", self.keep_candidate)
-        for button in (self.harmonize, self.alternate_voices, self.alternate_chords, self.revise, self.keep):
+        self.check = self.btn("Check displayed score", self.run_checks,
+                              "List range, voice-leading and chord issues in the score on screen")
+        for button in (self.harmonize, self.alternate_voices, self.alternate_chords, self.revise, self.keep,
+                       self.check):
             side.addWidget(button)
         self.detail = QLabel()
         self.detail.setObjectName("muted")
@@ -211,6 +234,7 @@ class MainWindow(QMainWindow):
         self.project, self.path = project, path
         self.current = self.candidate = None
         self.dirty = False
+        self.range_accepted = set()
         if path:
             self.last_dir = path.parent
         self.editor.load_project(project)
@@ -253,6 +277,8 @@ class MainWindow(QMainWindow):
         if self.editor.variant is not self.current:
             self.editor.show_variant(self.current)
         self.update_controls()
+        if self.checks is not None and self.checks.isVisible():
+            self.refresh_checks()
 
     def update_controls(self):
         busy = self.job is not None
@@ -282,8 +308,45 @@ class MainWindow(QMainWindow):
         self.refresh_views()
         self.refresh_title()
 
+    def run_checks(self):
+        if self.checks is None:
+            self.checks = ChecksDialog(self)
+            self.checks.located.connect(self.editor.select_tick)
+        self.refresh_checks()
+        self.checks.show()
+        self.checks.raise_()
+        self.checks.activateWindow()
+
+    def refresh_checks(self):
+        shown = self.current
+        self.checks.show_findings(
+            self.project, (shown or self.project).tracks,
+            shown.chords if shown else self.project.chords,
+            "Unsaved suggestion" if shown is not None and shown is self.candidate
+            else (shown.name if shown else "Source score"))
+
+    def confirm_ranges(self):
+        """Ask once about entered notes outside a voice's range, then let later searches through."""
+        found = range_findings(self.project, self.project.tracks)
+        fresh = [f for f in found if (f.voices, f.tick, f.message) not in self.range_accepted]
+        if not fresh:
+            return True
+        lines = "\n".join(describe(self.project, f) for f in fresh[:8])
+        if len(fresh) > 8:
+            lines += f"\n… and {len(fresh) - 8} more."
+        answer = QMessageBox.question(
+            self, "Notes outside the recommended range",
+            f"{lines}\n\nHarmonize anyway? The other voices have less room near these notes.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self.range_accepted.update((f.voices, f.tick, f.message) for f in found)
+        return True
+
     def search(self, operation):
         if self.job or (operation != "generate" and self.current is None):
+            return
+        if not self.confirm_ranges():
             return
         self.player.stop()
         job = HarmonyJob(self.project, operation, self.current, self)
@@ -514,9 +577,13 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Choral Song Builder")
     app.setStyle("Fusion")
-    # Use a light native palette for controls, menus and dialogs under dark desktop themes.
-    palette = app.style().standardPalette()
-    app.setPalette(palette)
+    # The score and the stylesheet are drawn for a light background. Ask Qt for
+    # its light scheme where it can be asked (6.8 and later), and set a light
+    # palette either way so nothing inherits dark-mode colours.
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme"):
+        hints.setColorScheme(Qt.ColorScheme.Light)
+    app.setPalette(light_palette())
     app.setStyleSheet(STYLE)
     window = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None)
     screen = window.screen().availableGeometry()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 import hashlib
 import json
@@ -22,6 +22,9 @@ NATURALS = (0, 2, 4, 5, 7, 9, 11)
 SCALES = {"major": NATURALS, "minor": (0, 2, 3, 5, 7, 8, 10)}
 FLAT_KEYS = {"F", "Bb", "Eb", "Ab", "Db", "Gb", "Cb"}
 PITCH_PATTERN = re.compile(r"^([A-Ga-g])([#b]*)(-?\d+)?$")
+# A fermata holds its note for this many times the written value.
+FERMATA_DEFAULT = 1.5
+FERMATA_RANGE = (1.1, 4.0)
 
 
 def _split_name(value: str) -> tuple[str, int, int | None]:
@@ -149,6 +152,10 @@ class Project:
     refrain: int | None = None
     variants: dict[str, Variant] = field(default_factory=dict)
     arrangement: dict = field(default_factory=dict)
+    # A written introduction occupies the ticks before intro_end; 0 means there is none.
+    intro_end: int = 0
+    # Hold factor of each fermata, keyed by the tick at which its melody note starts.
+    fermatas: dict[int, float] = field(default_factory=dict)
 
     @property
     def length(self) -> int:
@@ -285,6 +292,140 @@ def extend_chords(project: Project, covered: int) -> bool:
     return bool(fresh)
 
 
+def sections(project: Project) -> dict[str, tuple[int, int] | None]:
+    """Tick ranges of the written introduction, the stanza and the refrain."""
+    end = project.length
+    start = project.intro_end if 0 < project.intro_end < end else 0
+    refrain = project.refrain if project.refrain is not None and start < project.refrain < end else None
+    return {
+        "introduction": (0, start) if start else None,
+        "stanza": (start, end if refrain is None else refrain),
+        "refrain": None if refrain is None else (refrain, end),
+    }
+
+
+def phrase_starts(project: Project) -> list[int]:
+    """Marked phrase starts together with those the sections imply, in order."""
+    marks = {0, *project.phrases}
+    marks.update(span[0] for span in sections(project).values() if span)
+    return sorted(tick for tick in marks if 0 <= tick < max(1, project.length))
+
+
+def event_starts(events: list[Event]) -> list[int]:
+    """The tick at which each event begins."""
+    ticks, tick = [], 0
+    for event in events:
+        ticks.append(tick)
+        tick += event.duration
+    return ticks
+
+
+def _mend_ties(events: list[Event]) -> None:
+    """Drop a tie that no longer continues the same sounding pitch."""
+    for index, event in enumerate(events):
+        if not event.tie:
+            continue
+        previous = events[index - 1] if index else None
+        if event.rest or previous is None or previous.rest or (
+            event.pitch is not None and previous.pitch is not None and event.pitch != previous.pitch
+        ):
+            event.tie = False
+
+
+def trim_marks(project: Project) -> None:
+    """Remove chord points, phrase and section marks and fermatas the score no longer reaches."""
+    length = max(1, project.length)
+    project.chords = {tick: label for tick, label in project.chords.items() if tick < length}
+    project.phrases = sorted({0, *(tick for tick in project.phrases if tick < length)})
+    if project.intro_end >= length:
+        project.intro_end = 0
+    if project.refrain is not None and (project.refrain >= length or project.refrain <= project.intro_end):
+        project.refrain = None
+    attacks = set(event_starts(project.tracks.get(project.melody, [])))
+    project.fermatas = {tick: factor for tick, factor in sorted(project.fermatas.items()) if tick in attacks}
+
+
+def _shift_marks(project: Project, tick: int, delta: int) -> None:
+    """Move every mark at or after tick by delta. A cut clamps the marks inside it to its start."""
+    def moved(mark: int) -> int:
+        if mark < tick or (delta > 0 and mark == 0):
+            return mark
+        return mark + delta if delta > 0 else max(tick, mark + delta)
+
+    chords: dict[int, str] = {}
+    for mark, label in sorted(project.chords.items()):
+        target = moved(mark)
+        if not chords.get(target):  # A pinned chord wins when two points meet.
+            chords[target] = label
+    project.chords = dict(sorted(chords.items()))
+    project.phrases = sorted({moved(mark) for mark in project.phrases})
+    if project.refrain is not None:
+        project.refrain = moved(project.refrain)
+    if project.intro_end:
+        project.intro_end = moved(project.intro_end)
+    # A fermata belongs to its note: it travels with the note and goes when the note goes.
+    project.fermatas = {
+        mark + delta if mark >= tick else mark: factor
+        for mark, factor in project.fermatas.items()
+        if delta > 0 or not tick <= mark < tick - delta
+    }
+
+
+def insert_slot(project: Project, voice: str, index: int, duration: int, rest: bool = False) -> None:
+    """Put a new slot before events[index] and make the same room in every other voice.
+
+    A voice that is holding a note or a rest across the place holds it for
+    longer. A voice that starts a note there gets an unpitched slot first.
+    """
+    def place(track: list[Event], at: int, slot: Event) -> None:
+        # A note that was tied across this point starts afresh after the new slot.
+        if at < len(track):
+            track[at].tie = False
+        track.insert(at, slot)
+
+    events = project.tracks[voice]
+    index = max(0, min(index, len(events)))
+    tick = sum(event.duration for event in events[:index])
+    place(events, index, Event(duration, rest=rest))
+    for other, track in project.tracks.items():
+        if other == voice or not track:
+            continue
+        starts = event_starts(track)
+        if tick >= starts[-1] + track[-1].duration:
+            continue
+        if tick in starts:
+            place(track, starts.index(tick), Event(duration))
+        else:
+            track[max(i for i, start in enumerate(starts) if start < tick)].duration += duration
+    _shift_marks(project, tick, duration)
+    trim_marks(project)
+
+
+def delete_slot(project: Project, voice: str, index: int) -> None:
+    """Remove events[index] and the time it occupied from every voice."""
+    events = project.tracks[voice]
+    tick = sum(event.duration for event in events[:index])
+    duration = events.pop(index).duration
+    end = tick + duration
+    for other, track in project.tracks.items():
+        if other == voice:
+            continue
+        kept, start = [], 0
+        for event in track:
+            stop = start + event.duration
+            remaining = event.duration - max(0, min(stop, end) - max(start, tick))
+            if remaining == event.duration:
+                kept.append(event)
+            elif remaining > 0:
+                kept.append(replace(event, duration=remaining))
+            start = stop
+        project.tracks[other] = kept
+    for track in project.tracks.values():
+        _mend_ties(track)
+    _shift_marks(project, tick, -duration)
+    trim_marks(project)
+
+
 def _integer(value, name: str, minimum: int = 0) -> int:
     if type(value) is not int or value < minimum:
         raise ValueError(f"{name} must be an integer of at least {minimum}.")
@@ -352,6 +493,20 @@ def validate_project(project: Project) -> None:
         _integer(project.refrain, "Refrain position")
         if project.refrain >= max(1, length):
             raise ValueError("Refrain starts outside the score.")
+    _integer(project.intro_end, "Introduction end")
+    if project.intro_end >= max(1, length):
+        raise ValueError("The introduction must end inside the score.")
+    if project.refrain is not None and project.intro_end and project.refrain <= project.intro_end:
+        raise ValueError("The refrain must start after the stanza does.")
+    if not isinstance(project.fermatas, dict):
+        raise ValueError("Fermatas must be an object.")
+    for tick, factor in project.fermatas.items():
+        _integer(tick, "Fermata position")
+        if tick >= max(1, length) or type(factor) not in (int, float) or not (
+            FERMATA_RANGE[0] - 1e-9 <= factor <= FERMATA_RANGE[1] + 1e-9
+        ):
+            raise ValueError(f"A fermata must lie inside the score and hold between "
+                             f"{FERMATA_RANGE[0]} and {FERMATA_RANGE[1]} times the note.")
     if not isinstance(project.variants, dict) or not isinstance(project.arrangement, dict):
         raise ValueError("Invalid variants or arrangement settings.")
     for name, variant in project.variants.items():
@@ -410,6 +565,8 @@ def load_project(path: str | Path) -> Project:
         data = obj["project"]
         data["tracks"] = _decode_tracks(data["tracks"])
         data["chords"] = _decode_chords(data["chords"])
+        if "fermatas" in data:  # Absent from files written before fermatas existed.
+            data["fermatas"] = _decode_chords(data["fermatas"])
         for name, v in data["variants"].items():
             v["tracks"] = _decode_tracks(v["tracks"])
             v["chords"] = _decode_chords(v["chords"])

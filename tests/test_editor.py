@@ -81,6 +81,40 @@ class EditorTests(unittest.TestCase):
         self.assertIsNone(self.project.tracks["A"][0].pitch)
         self.assertFalse(self.editor.staff.grab().isNull())
 
+    def test_insert_delete_and_form_marks(self):
+        keys = Qt.Key
+        staff = self.editor.staff
+        for _ in range(4):
+            QTest.keyClick(staff, keys.Key_3)
+        staff.selected.emit("S", 1)
+        self.editor.insert.click()
+        QTest.keyClick(staff, keys.Key_4)   # An eighth goes in front of the second quarter.
+        self.assertEqual([e.duration for e in self.project.tracks["S"]], [96, 48, 96, 96, 96])
+        self.assertEqual(self.editor.index, 2)
+        self.editor.insert.click()
+        staff.selected.emit("S", 1)
+        QTest.keyClick(staff, keys.Key_Delete)
+        self.assertEqual([e.duration for e in self.project.tracks["S"]], [96, 96, 96, 96])
+        QTest.keyClick(staff, keys.Key_Backspace)
+        self.assertEqual(len(self.project.tracks["S"]), 5)
+        self.button("Delete slot").click()
+        self.assertEqual(len(self.project.tracks["S"]), 4)
+
+        self.editor.tabs.setCurrentIndex(2)
+        self.assertEqual([self.editor.chord.itemData(i) for i in range(1, self.editor.chord.count())],
+                         ["I", "ii", "iii", "IV", "V", "vi", "vii°"])
+        self.editor.point.setCurrentIndex(self.editor.point.findData(PPQ))
+        self.button("Stanza start / clear").click()
+        self.assertEqual(self.project.intro_end, PPQ)
+        self.editor.hold.setValue(2.0)
+        self.button("Fermata / clear").click()
+        self.assertEqual(self.project.fermatas, {PPQ: 2.0})
+        self.editor.undo_button.click()
+        self.assertEqual(self.project.fermatas, {})
+        self.editor.redo_button.click()
+        self.assertEqual(self.project.fermatas, {PPQ: 2.0})
+        self.assertFalse(staff.grab().isNull())
+
 
 if __name__ == "__main__":
     unittest.main()

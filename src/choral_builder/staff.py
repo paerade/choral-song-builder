@@ -7,13 +7,15 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QPen, QRawFont, QTransform
 from PySide6.QtWidgets import QFrame, QScrollArea, QWidget
 
-from .model import PPQ, VOICES, degree, note_name, parse_pitch
+from .model import PPQ, VOICES, degree, note_name, sections
+from .theory import UNKNOWN, display
 
 
 INK = QColor("#263735")
 GUIDE = QColor("#94a19b")
 MUTED = QColor("#5c6d66")
 TEAL = QColor("#176856")
+ALERT = QColor("#c0504d")
 PAPER = QColor("#fffefa")
 ROW = 107
 FIRST_TOP = 89
@@ -59,16 +61,6 @@ def _spelled(pitch, explicit, tonic, mode):
     return letter, alter, octave
 
 
-def _chord_label(roman, project):
-    offsets = {"I": 0, "IV": 5, "V": 7}
-    if roman.upper() not in offsets:
-        return roman
-    pitch = parse_pitch(project.tonic + "4") + offsets[roman.upper()]
-    root = re.sub(r"-?\d+$", "", note_name(pitch, project.tonic, project.mode))
-    root = root.replace("b", "♭").replace("#", "♯")
-    return f"{root}{'m' if roman.islower() else ''} · {roman}"
-
-
 def _symbols(ticks):
     """Split into ordinary and single-dotted values when a barline divides a note."""
     while ticks > 0:
@@ -99,6 +91,7 @@ class _Glyph:
     sign: str
     tied: bool
     degree: str
+    fermata: float = 0.0
 
 
 class _Paper(QWidget):
@@ -124,10 +117,16 @@ class _Paper(QWidget):
             self.update()
             return
         tracks = (variant or project).tracks
-        self.chords = {int(t): _chord_label(n, project) for t, n in (variant or project).chords.items() if n}
+        self.chords = {int(t): display(project, n) for t, n in (variant or project).chords.items() if n}
         self.markers = {int(t): f"Phrase {i + 1}" for i, t in enumerate(sorted(project.phrases))}
-        if project.refrain is not None:
-            self.markers[int(project.refrain)] = "Refrain"
+        # A section name replaces the phrase number it coincides with.
+        parts = sections(project)
+        if parts["introduction"] is not None:
+            self.markers[0] = "Introduction"
+            self.markers[parts["stanza"][0]] = "Stanza"
+        if parts["refrain"] is not None:
+            self.markers[parts["refrain"][0]] = "Refrain"
+        fermatas = project.fermatas
         self.key_count, signature = _key(project.tonic, project.mode)
         self.gutter = 140 + 7 * abs(self.key_count)
         actual = max((sum(e.duration for e in seq) for seq in tracks.values()), default=0)
@@ -171,8 +170,9 @@ class _Paper(QWidget):
                             if voice == project.melody:
                                 spelled = letter + ("#" * alter if alter >= 0 else "b" * -alter) + str(octave)
                                 label = str(degree(pitch, project.tonic, project.mode, spelled))
+                        hold = fermatas.get(now, 0.0) if voice == project.melody and at == now else 0.0
                         self.glyphs[voice].append(_Glyph(at, at + value, i, base, dotted, event.rest,
-                                                         pitch, step, sign, continued, label))
+                                                         pitch, step, sign, continued, label, hold))
                         points.add(at)
                         points.add(at + value)
                         at += value
@@ -420,11 +420,21 @@ class _Paper(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(ink)
             p.drawEllipse(QPointF(x + 9.5, dot_y), 1.55, 1.55)
+        label_top = min(top - 27, y - (21 if y <= middle else 47))
         if glyph.degree:
             p.setFont(_font(12, True))
             p.setPen(TEAL)
-            p.drawText(QRectF(x - 18, min(top - 27, y - (21 if y <= middle else 47)), 36, 17),
-                       Qt.AlignmentFlag.AlignCenter, glyph.degree)
+            p.drawText(QRectF(x - 18, label_top, 36, 17), Qt.AlignmentFlag.AlignCenter, glyph.degree)
+        if glyph.fermata:
+            # An arc with a dot under it, just above the scale degree (or the staff, for a rest).
+            base = (label_top if glyph.degree else top - 12) + 2.5
+            arc = QPainterPath(QPointF(x - 7.5, base))
+            arc.cubicTo(x - 7.5, base - 8.5, x + 7.5, base - 8.5, x + 7.5, base)
+            arc.cubicTo(x + 5.8, base - 6.3, x - 5.8, base - 6.3, x - 7.5, base)
+            p.fillPath(arc, INK)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(INK)
+            p.drawEllipse(QPointF(x, base - 1.5), 1.4, 1.4)
         return y
 
     def paintEvent(self, event):
@@ -468,7 +478,7 @@ class _Paper(QWidget):
         for tick, label in self.chords.items():
             x = self.coords.get(tick)
             if x is not None and visible_left - 70 <= x <= right:
-                p.setPen(INK)
+                p.setPen(ALERT if label == UNKNOWN else INK)
                 p.drawText(QPointF(x - 4, 54), label)
         for row, voice in enumerate(VOICES):
             top = self.first_top + row * self.row_gap

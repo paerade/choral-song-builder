@@ -8,15 +8,17 @@ from fractions import Fraction
 
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .model import (
-    PPQ, VOICES, Event, Project, Variant, chord_reach, default_chords, degree,
-    extend_chords, location, note_name, parse_pitch,
+    FERMATA_DEFAULT, FERMATA_RANGE, PPQ, VOICES, Event, Project, Variant, chord_reach,
+    default_chords, degree, delete_slot, event_starts, extend_chords, insert_slot, location,
+    note_name, parse_pitch, trim_marks,
 )
 from .staff import StaffView
+from .theory import triads
 
 
 NAMES = {"S": "Soprano", "A": "Alto", "T": "Tenor", "B": "Bass"}
@@ -55,13 +57,16 @@ class _EditState:
     phrases: list
     refrain: int | None
     melody: str
+    intro_end: int
+    fermatas: dict
     selection: _Selection
 
     @classmethod
     def capture(cls, project, voice, index):
         return cls(
             deepcopy(project.tracks), project.chords.copy(), project.phrases.copy(),
-            project.refrain, project.melody, _Selection(voice, index),
+            project.refrain, project.melody, project.intro_end, project.fermatas.copy(),
+            _Selection(voice, index),
         )
 
     def restore(self, project):
@@ -70,6 +75,8 @@ class _EditState:
         project.phrases = self.phrases.copy()
         project.refrain = self.refrain
         project.melody = self.melody
+        project.intro_end = self.intro_end
+        project.fermatas = self.fermatas.copy()
 
 
 class Editor(QWidget):
@@ -143,10 +150,12 @@ class Editor(QWidget):
             _button(f"{i}  {name}", lambda checked=False, n=ticks: self._append(n), row)
         self.dot = QCheckBox("Dotted")
         self.rest = QCheckBox("Rest")
-        self.dot.clicked.connect(self._focus)
-        self.rest.clicked.connect(self._focus)
-        row.addWidget(self.dot)
-        row.addWidget(self.rest)
+        self.insert = QCheckBox("Insert before selection")
+        self.insert.setToolTip("Durations go in front of the selected slot instead of at the end. "
+                               "Every voice makes the same room.")
+        for box in (self.dot, self.rest, self.insert):
+            box.clicked.connect(self._focus)
+            row.addWidget(box)
         row.addStretch()
 
         edits = QHBoxLayout()
@@ -156,8 +165,9 @@ class Editor(QWidget):
         _button("Merge with next", self._merge, edits)
         _button("Tie / untie", self._tie, edits)
         _button("Note / rest", self._convert_rest, edits)
+        _button("Delete slot", self._delete, edits)
         edits.addStretch()
-        tip = QLabel("With the score focused, 1–6 append durations, Shift dots the entry, R toggles rests and Backspace undoes. Click a slot to edit it.")
+        tip = QLabel("With the score focused, 1–6 append durations, Shift dots the entry, R toggles rests, Delete removes the selected slot and Backspace undoes. Click a slot to edit it.")
         tip.setWordWrap(True)
         layout.addWidget(tip)
         self.tabs.addTab(page, "Rhythm")
@@ -220,7 +230,23 @@ class Editor(QWidget):
         _button("Phrase start / clear", self._phrase, actions)
         _button("Refrain start / clear", self._refrain, actions)
         actions.addStretch()
-        tip = QLabel("Auto lets the harmonizer choose the chord. Phrase starts define the last-phrase introduction. The refrain begins at the selected score position.")
+        form = QHBoxLayout()
+        layout.addLayout(form)
+        _button("Stanza start / clear", self._stanza_start, form).setToolTip(
+            "Everything before this position becomes a written introduction.")
+        form.addSpacing(14)
+        form.addWidget(QLabel("Fermata holds"))
+        self.hold = QDoubleSpinBox()
+        self.hold.setDecimals(1)
+        self.hold.setSingleStep(0.1)
+        self.hold.setRange(*FERMATA_RANGE)
+        self.hold.setValue(FERMATA_DEFAULT)
+        self.hold.setPrefix("× ")
+        self.hold.setToolTip("How long the note is held, as a multiple of its written value.")
+        form.addWidget(self.hold)
+        _button("Fermata / clear", self._fermata, form)
+        form.addStretch()
+        tip = QLabel("Auto lets the harmonizer choose among I, IV and V; any other triad can be pinned. Phrase starts shape the cadences and the phrase introductions. A stanza start marks what comes before it as a written introduction, and the refrain runs from its start to the end.")
         tip.setWordWrap(True)
         layout.addWidget(tip)
         self.tabs.addTab(page, "Harmony and form")
@@ -275,7 +301,9 @@ class Editor(QWidget):
         return _EditState.capture(self.project, self.voice, self.index)
 
     def _commit(self, before):
-        # A pinned chord grid keeps pace with the rhythm entered after it.
+        # Marks the edit left beyond the score or on a vanished note go, and a
+        # pinned chord grid keeps pace with the rhythm entered after it.
+        trim_marks(self.project)
         extend_chords(self.project, chord_reach(before.tracks, before.melody))
         self._past.append(before)
         if len(self._past) > 120:
@@ -386,8 +414,21 @@ class Editor(QWidget):
         if shifted or self.dot.isChecked():
             duration = duration * 3 // 2
         events = self._track()
-        events.append(Event(duration, rest=self.rest.isChecked()))
-        self.index = len(events)-1
+        if self.insert.isChecked() and self.index < len(events):
+            insert_slot(self.project, self.voice, self.index, duration, self.rest.isChecked())
+            self.index += 1  # Stay on the slot the new one went in front of.
+        else:
+            events.append(Event(duration, rest=self.rest.isChecked()))
+            self.index = len(events)-1
+        self._commit(before)
+
+    def _delete(self):
+        if self._current() is None:
+            self._notice("Select the slot to delete.")
+            return
+        before = self._capture()
+        delete_slot(self.project, self.voice, self.index)
+        self.index = min(self.index, max(0, len(self._track())-1))
         self._commit(before)
 
     def _current(self):
@@ -548,12 +589,7 @@ class Editor(QWidget):
                 t += event.duration
             self._sync_ties(new)
             self.project.tracks[v] = new
-        # Copying over a longer target can shorten the project.
-        length = max(1,self.project.length)
-        self.project.chords = {t:c for t,c in self.project.chords.items() if t < length}
-        self.project.phrases = [t for t in self.project.phrases if t < length]
-        if self.project.refrain is not None and self.project.refrain >= length:
-            self.project.refrain = None
+        # Copying over a longer target can shorten the project; _commit trims the marks.
         self._commit(before)
 
     def _move(self, direction):
@@ -619,12 +655,12 @@ class Editor(QWidget):
     def _configure_chords(self):
         self.chord.clear()
         self.chord.addItem("Auto chord", "")
-        choices = ("I","IV","V") if self.project.mode == "major" else ("i","iv","V")
-        for name in choices:
+        for name in triads(self.project):
             self.chord.addItem(name, name)
 
     def _refresh_points(self):
-        marks = {0, *self.project.phrases, *self.project.chords, *default_chords(self.project)}
+        marks = {0, *self.project.phrases, *self.project.chords, *default_chords(self.project),
+                 *self.project.fermatas, self.project.intro_end}
         if self.project.refrain is not None:
             marks.add(self.project.refrain)
         for events in self.project.tracks.values():
@@ -649,6 +685,10 @@ class Editor(QWidget):
                 tags.append("phrase")
             if tick == self.project.refrain:
                 tags.append("refrain")
+            if tick and tick == self.project.intro_end:
+                tags.append("stanza start")
+            if tick in self.project.fermatas:
+                tags.append(f"fermata ×{self.project.fermatas[tick]:g}")
             label = location(self.project,tick)
             self.point.addItem(label + ("  ·  "+", ".join(tags) if tags else ""),tick)
         self.point.setCurrentIndex(max(0,self.point.findData(self._position)))
@@ -661,6 +701,8 @@ class Editor(QWidget):
         self._position = self.point.currentData()
         label = self.project.chords.get(self._position,"")
         self.chord.setCurrentIndex(max(0,self.chord.findData(label)))
+        if self._position in self.project.fermatas:
+            self.hold.setValue(self.project.fermatas[self._position])
 
     def _at_selected(self):
         index = self.point.findData(self.selected_tick())
@@ -728,10 +770,58 @@ class Editor(QWidget):
         self._commit(before)
 
     def _refrain(self):
-        if self._can_mark():
-            before = self._capture()
-            self.project.refrain = None if self.project.refrain == self._position else self._position
-            self._commit(before)
+        if not self._can_mark():
+            return
+        if self.project.refrain != self._position and self._position <= self.project.intro_end:
+            self._notice("The refrain has to start after the stanza does.")
+            return
+        before = self._capture()
+        self.project.refrain = None if self.project.refrain == self._position else self._position
+        self._commit(before)
+
+    def _stanza_start(self):
+        if not self._can_mark():
+            return
+        tick = self._position
+        if tick == 0:
+            self._notice("Select the first note of the stanza. Everything before it becomes the introduction.")
+            return
+        if self.project.intro_end != tick and self.project.refrain is not None and self.project.refrain <= tick:
+            self._notice("The stanza has to start before the refrain does.")
+            return
+        before = self._capture()
+        self.project.intro_end = 0 if self.project.intro_end == tick else tick
+        self._commit(before)
+
+    def _fermata(self):
+        if not self._can_mark():
+            return
+        tick = self._position
+        if tick not in event_starts(self.project.tracks[self.project.melody]):
+            self._notice("A fermata sits on a melody note or rest. Select the position where one starts.")
+            return
+        factor = round(self.hold.value(), 1)
+        before = self._capture()
+        if self.project.fermatas.get(tick) == factor:
+            del self.project.fermatas[tick]
+        else:
+            self.project.fermatas[tick] = factor
+        self._commit(before)
+
+    def select_tick(self, voice, tick):
+        """Select the slot sounding at a tick. An unknown voice keeps the active one."""
+        if self.project is None:
+            return
+        voice = voice if voice in VOICES else self.voice
+        events = (self.variant or self.project).tracks[voice]
+        start, index = 0, max(0, len(events)-1)
+        for i, event in enumerate(events):
+            if tick < start + event.duration:
+                index = i
+                break
+            start += event.duration
+        self._set_voice(voice, index)
+        self._focus()
 
     def eventFilter(self, obj, event):
         if event.type() != QEvent.Type.KeyPress or self.project is None or self.variant is not None:
@@ -756,6 +846,9 @@ class Editor(QWidget):
             return True
         mode = self.tabs.currentIndex()
         if mode == 0:
+            if key == k.Key_Delete:
+                self._delete()
+                return True
             digit = 0
             if k.Key_1 <= key <= k.Key_6:
                 digit = int(key)-int(k.Key_0)
