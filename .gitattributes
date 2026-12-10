@@ -1,0 +1,3 @@
+# The sources use LF line endings; keep them that way on Windows.
+* text=auto eol=lf
+*.mid binary

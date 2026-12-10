@@ -1,0 +1,353 @@
+"""Editable score, musical coordinates, and versioned project persistence."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from fractions import Fraction
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+
+PPQ = 96
+VOICES = ("S", "A", "T", "B")
+SCHEMA_VERSION = 1
+FORMAT = "choral-builder"
+LETTERS = "CDEFGAB"
+NATURALS = (0, 2, 4, 5, 7, 9, 11)
+SCALES = {"major": NATURALS, "minor": (0, 2, 3, 5, 7, 8, 10)}
+FLAT_KEYS = {"F", "Bb", "Eb", "Ab", "Db", "Gb", "Cb"}
+PITCH_PATTERN = re.compile(r"^([A-Ga-g])([#b]*)(-?\d+)?$")
+
+
+def _split_name(value: str) -> tuple[str, int, int | None]:
+    normal = value.strip().replace("♯", "#").replace("♭", "b").replace("♮", "")
+    match = PITCH_PATTERN.fullmatch(normal)
+    if not match or ("#" in match[2] and "b" in match[2]):
+        raise ValueError(f"Invalid pitch spelling {value!r}. Try C4, F#4, or Bb3.")
+    return match[1].upper(), match[2].count("#") - match[2].count("b"), (
+        int(match[3]) if match[3] is not None else None
+    )
+
+
+def _pitch_class(letter: str, alteration: int) -> int:
+    return (NATURALS[LETTERS.index(letter)] + alteration) % 12
+
+
+def parse_pitch(value: str) -> int:
+    """Read scientific pitch notation, where middle C is C4 (MIDI note 60)."""
+    letter, alteration, octave = _split_name(value)
+    if octave is None:
+        raise ValueError("Enter an octave, for example C4.")
+    pitch = 12 * (octave + 1) + NATURALS[LETTERS.index(letter)] + alteration
+    if not 0 <= pitch <= 127:
+        raise ValueError("Pitch falls outside MIDI's 0–127 range.")
+    return pitch
+
+
+def _spelled_scale(tonic: str, mode: str) -> list[tuple[str, int, int]]:
+    letter, alteration, octave = _split_name(tonic)
+    if octave is not None or mode not in SCALES:
+        raise ValueError("A key needs a tonic pitch class and major or minor mode.")
+    root = _pitch_class(letter, alteration)
+    result = []
+    for i, offset in enumerate(SCALES[mode]):
+        index = (LETTERS.index(letter) + i) % 7
+        pc = (root + offset) % 12
+        delta = (pc - NATURALS[index] + 6) % 12 - 6
+        result.append((LETTERS[index], delta, pc))
+    return result
+
+
+def _choose_spelling(pitch: int, tonic: str, mode: str) -> tuple[str, int]:
+    scale = _spelled_scale(tonic, mode)
+    pc = pitch % 12
+    for letter, alteration, scale_pc in scale:
+        if scale_pc == pc:
+            return letter, alteration
+    if mode == "minor" and pc == (scale[0][2] - 1) % 12:
+        return scale[6][0], scale[6][1] + 1
+    # For an unspelled chromatic pitch, prefer the key signature's direction.
+    prefer_flats = sum(a for _, a, _ in scale) < 0
+    if not any(a for _, a, _ in scale):
+        prefer_flats = tonic in FLAT_KEYS
+    preferred_sign = -1 if prefer_flats else 1
+    candidates = [
+        (abs(alteration + sign), sign != preferred_sign, letter, alteration + sign)
+        for letter, alteration, scale_pc in scale
+        for sign in (-1, 1)
+        if (scale_pc + sign) % 12 == pc
+    ]
+    _, _, letter, alteration = min(candidates)
+    return letter, alteration
+
+
+def note_name(pitch: int, tonic: str = "C", mode: str = "major") -> str:
+    """Return a key-aware note name at concert pitch, including octave."""
+    letter, alteration = _choose_spelling(pitch, tonic, mode)
+    octave = (pitch - NATURALS[LETTERS.index(letter)] - alteration) // 12 - 1
+    accidental = "#" * max(0, alteration) + "b" * max(0, -alteration)
+    return f"{letter}{accidental}{octave}"
+
+
+def degree(pitch: int, tonic: str, mode: str, spelling: str = "") -> str:
+    """Return the spelled degree; minor alterations use natural minor as baseline."""
+    if spelling:
+        letter, alteration, octave = _split_name(spelling)
+        if _pitch_class(letter, alteration) != pitch % 12 or (
+            octave is not None and parse_pitch(spelling) != pitch
+        ):
+            raise ValueError(f"{spelling!r} does not match MIDI pitch {pitch}.")
+    else:
+        letter, alteration = _choose_spelling(pitch, tonic, mode)
+    scale = _spelled_scale(tonic, mode)
+    i = next(i for i, item in enumerate(scale) if item[0] == letter)
+    delta = alteration - scale[i][1]
+    return "♯" * max(0, delta) + "♭" * max(0, -delta) + str(i + 1)
+
+
+@dataclass
+class Event:
+    duration: int
+    pitch: int | None = None
+    rest: bool = False
+    tie: bool = False
+    spelling: str = ""
+
+
+def _new_tracks() -> dict[str, list[Event]]:
+    return {v: [] for v in VOICES}
+
+
+@dataclass
+class Variant:
+    name: str
+    tracks: dict[str, list[Event]]
+    chords: dict[int, str]
+    source: str
+    score: float = 0
+
+
+@dataclass
+class Project:
+    name: str
+    tonic: str = "C"
+    mode: str = "major"
+    numerator: int = 4
+    denominator: int = 4
+    tempo: float = 90
+    beat_ticks: int = PPQ
+    pickup: int = 0
+    melody: str = "S"
+    tracks: dict[str, list[Event]] = field(default_factory=_new_tracks)
+    chords: dict[int, str] = field(default_factory=dict)
+    phrases: list[int] = field(default_factory=lambda: [0])
+    refrain: int | None = None
+    variants: dict[str, Variant] = field(default_factory=dict)
+    arrangement: dict = field(default_factory=dict)
+
+    @property
+    def length(self) -> int:
+        return max((sum(e.duration for e in events) for events in self.tracks.values()), default=0)
+
+    @property
+    def bar_ticks(self) -> int:
+        return self.numerator * 4 * PPQ // self.denominator
+
+    def fingerprint(self) -> str:
+        inputs = {
+            "tonic": self.tonic, "mode": self.mode, "meter": [self.numerator, self.denominator],
+            "pickup": self.pickup, "melody": self.melody, "chords": self.chords,
+            "phrases": self.phrases, "refrain": self.refrain,
+            "tracks": {v: [asdict(e) for e in events] for v, events in self.tracks.items()},
+        }
+        encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+
+def location(project: Project, tick: int) -> str:
+    """Display a written measure and beat; pickup counts backwards from the downbeat."""
+    if tick < 0:
+        raise ValueError("A score position cannot be negative.")
+    if tick < project.pickup:
+        measure = "Pickup"
+        offset = project.bar_ticks - project.pickup + tick
+    else:
+        index, offset = divmod(tick - project.pickup, project.bar_ticks)
+        measure = f"m. {index + 1}"
+    beat = Fraction(offset * project.denominator, PPQ * 4) + 1
+    whole, remainder = divmod(beat.numerator, beat.denominator)
+    label = str(whole) if not remainder else f"{whole}+{remainder}/{beat.denominator}"
+    return f"{measure} · beat {label}"
+
+
+def default_chords(project: Project) -> dict[int, str]:
+    """Offer beat-level changes in common meters; sustained bass notes remain intact."""
+    length = project.length
+    if length == 0:
+        return {}
+    meter_unit = 4 * PPQ // project.denominator
+    compound = project.numerator >= 6 and project.numerator % 3 == 0
+    beat = meter_unit * (3 if compound else 1)
+    starts = {0}
+    bar = project.pickup - project.bar_ticks if project.pickup else 0
+    while bar < length:
+        starts.update(t for t in range(bar, bar + project.bar_ticks, beat) if 0 <= t < length)
+        bar += project.bar_ticks
+    bass = project.tracks.get("B", [])
+    if bass:
+        attacks: set[int] = set()
+        t = 0
+        for e in bass:
+            if not e.rest and not e.tie:
+                attacks.add(t)
+            t += e.duration
+        # A grid boundary in a bass rest is permissible; there is no held
+        # sounding root that would conflict with a new chord.
+        t = 0
+        eligible = set(attacks)
+        for e in bass:
+            if e.rest:
+                eligible.update(x for x in starts if t <= x < t + e.duration)
+            t += e.duration
+        starts = {0} | (starts & eligible)
+    return {tick: "" for tick in sorted(starts)}
+
+
+def _integer(value, name: str, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer of at least {minimum}.")
+    return value
+
+
+def _validate_tracks(tracks: dict) -> None:
+    if not isinstance(tracks, dict) or set(tracks) != set(VOICES):
+        raise ValueError("The score must contain exactly the S, A, T, and B tracks.")
+    for voice, events in tracks.items():
+        if not isinstance(events, list):
+            raise ValueError(f"Invalid event list in {voice}.")
+        previous = None
+        for e in events:
+            if not isinstance(e, Event):
+                raise ValueError(f"Invalid event in {voice}.")
+            _integer(e.duration, f"{voice} event duration", 1)
+            if e.pitch is not None and (type(e.pitch) is not int or not 0 <= e.pitch <= 127):
+                raise ValueError(f"Invalid MIDI pitch in {voice}.")
+            if type(e.rest) is not bool or type(e.tie) is not bool or not isinstance(e.spelling, str):
+                raise ValueError(f"Invalid event flags or spelling in {voice}.")
+            if e.rest and (e.pitch is not None or e.tie or e.spelling):
+                raise ValueError(f"A rest in {voice} carries pitch or tie information.")
+            if e.tie and (previous is None or previous.rest or (
+                e.pitch is not None and previous.pitch is not None and e.pitch != previous.pitch
+            )):
+                raise ValueError(f"Invalid tie in {voice}.")
+            if e.spelling and e.pitch is not None:
+                degree(e.pitch, "C", "major", e.spelling)
+            previous = e
+
+
+def _validate_chords(chords: dict, length: int) -> None:
+    if not isinstance(chords, dict):
+        raise ValueError("Chord grid must be an object.")
+    for tick, label in chords.items():
+        _integer(tick, "Chord position")
+        if tick >= max(1, length) or not isinstance(label, str):
+            raise ValueError("Invalid chord position or label.")
+
+
+def validate_project(project: Project) -> None:
+    if not isinstance(project.name, str) or not project.name.strip():
+        raise ValueError("Enter a project name.")
+    _spelled_scale(project.tonic, project.mode)
+    _integer(project.numerator, "Meter numerator", 1)
+    if type(project.denominator) is not int or project.denominator not in (1, 2, 4, 8, 16, 32):
+        raise ValueError("The meter denominator must be 1, 2, 4, 8, 16, or 32.")
+    if type(project.tempo) not in (int, float) or not math.isfinite(project.tempo) or project.tempo <= 0:
+        raise ValueError("Tempo must be positive and finite.")
+    _integer(project.beat_ticks, "Tempo beat duration", 1)
+    _integer(project.pickup, "Pickup duration")
+    if project.pickup >= project.bar_ticks or project.melody not in VOICES:
+        raise ValueError("Invalid pickup duration or melody voice.")
+    _validate_tracks(project.tracks)
+    length = project.length
+    _validate_chords(project.chords, length)
+    if not isinstance(project.phrases, list) or not project.phrases or project.phrases[0] != 0:
+        raise ValueError("The first phrase must start at the beginning.")
+    for t in project.phrases:
+        _integer(t, "Phrase position")
+    if project.phrases != sorted(set(project.phrases)) or project.phrases[-1] >= max(1, length):
+        raise ValueError("Phrase starts must be unique, ordered positions inside the score.")
+    if project.refrain is not None:
+        _integer(project.refrain, "Refrain position")
+        if project.refrain >= max(1, length):
+            raise ValueError("Refrain starts outside the score.")
+    if not isinstance(project.variants, dict) or not isinstance(project.arrangement, dict):
+        raise ValueError("Invalid variants or arrangement settings.")
+    for name, variant in project.variants.items():
+        if not isinstance(variant, Variant) or not name or variant.name != name:
+            raise ValueError("Invalid named harmonization.")
+        if not isinstance(variant.source, str) or type(variant.score) not in (float, int) or not math.isfinite(variant.score):
+            raise ValueError(f"Invalid source revision or ranking in {name}.")
+        _validate_tracks(variant.tracks)
+        vlength = max(sum(e.duration for e in variant.tracks[v]) for v in VOICES)
+        _validate_chords(variant.chords, vlength)
+
+
+def save_project(project: Project, path: str | Path) -> None:
+    """Save atomically. A failed write cannot replace an existing project."""
+    validate_project(project)
+    document = {"format": FORMAT, "version": SCHEMA_VERSION, "ppq": PPQ, "project": asdict(project)}
+    data = json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    path = Path(path)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _decode_tracks(tracks: dict) -> dict[str, list[Event]]:
+    return {voice: [Event(**e) for e in events] for voice, events in tracks.items()}
+
+
+def _decode_chords(values: dict) -> dict[int, str]:
+    result = {}
+    for raw, label in values.items():
+        if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or str(int(raw)) != raw:
+            raise ValueError("Invalid chord position in project file.")
+        result[int(raw)] = label
+    return result
+
+
+def load_project(path: str | Path) -> Project:
+    """Open a supported file and reconstruct strongly typed tracks and snapshots."""
+    try:
+        obj = json.loads(Path(path).read_text(encoding="utf-8"))
+        if obj.get("format") != FORMAT or type(obj.get("version")) is not int or obj.get("version") != SCHEMA_VERSION:
+            raise ValueError("Unrecognized project format or unsupported project version.")
+        if obj.get("ppq") != PPQ:
+            raise ValueError("Unsupported project time resolution.")
+        data = obj["project"]
+        data["tracks"] = _decode_tracks(data["tracks"])
+        data["chords"] = _decode_chords(data["chords"])
+        for name, v in data["variants"].items():
+            v["tracks"] = _decode_tracks(v["tracks"])
+            v["chords"] = _decode_chords(v["chords"])
+            data["variants"][name] = Variant(**v)
+        project = Project(**data)
+        validate_project(project)
+        return project
+    except (TypeError, AttributeError, KeyError) as exc:
+        raise ValueError(f"Invalid project file: {exc}") from exc

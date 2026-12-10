@@ -1,0 +1,21 @@
+# Environment and build output
+.venv/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+
+# Files the Claude desktop app drops here
+Claude outputs/
+
+# Editors and Windows
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Interrupted saves
+*.tmp
