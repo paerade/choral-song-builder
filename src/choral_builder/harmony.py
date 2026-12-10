@@ -20,6 +20,7 @@ from .model import PPQ, VOICES, Variant, default_chords, location, parse_pitch
 RANGES = ((60, 81), (55, 74), (48, 67), (40, 60))
 PAIRS = tuple(combinations(range(4), 2))
 BEAM_WIDTH = 36
+ALTERNATIVE_LIMIT = 12
 SILENT = -1
 
 
@@ -336,6 +337,74 @@ def _search(project, frames, leading, excluded, compare_chords):
     return path, score
 
 
+class _Ranking:
+    """The distinct settings of one score, found on demand from the preferred one down.
+
+    Each rank excludes the ones before it. A rank is searched for once and
+    kept, so asking for the next alternative costs a single further search.
+    """
+
+    def __init__(self, project, fixed_chords=None):
+        table = _chord_table(project)
+        self.project = project
+        self.leading = table['V'][1]
+        self.prepared, starts, length = _prepare_tracks(project)
+        spans = _span_map(project, fixed_chords, length, table)
+        self.frames = _frames(project, self.prepared, starts, length, table, spans)
+        self.progressions = fixed_chords is None
+        self.polish = self.progressions and any(not chord for chord in spans.values())
+        self.source = project.fingerprint()
+        self.paths = []        # (path, score) of each rank found so far
+        self.excluded = []     # what later ranks must differ from
+        self.settings = {}     # rank -> finished Variant
+        self.exhausted = None  # the search's report that no further rank exists
+
+    def reaches(self, rank):
+        """Search as far as `rank`. False means the score has fewer settings."""
+        while len(self.paths) <= rank and self.exhausted is None:
+            try:
+                path, score = _search(self.project, self.frames, self.leading,
+                                      self.excluded, self.progressions)
+            except ValueError as error:
+                if not self.paths:
+                    raise  # The score itself cannot be set.
+                self.exhausted = error
+                break
+            self.paths.append((path, score))
+            self.excluded.append(tuple(item[0 if self.progressions else 1] for item in path))
+        return rank < len(self.paths)
+
+    def chords(self, rank):
+        path, _ = self.paths[rank]
+        return {frame.tick: chord for frame, (chord, _) in zip(self.frames, path) if frame.span_start}
+
+    def built(self, rank):
+        """The remembered setting of a rank that `reaches` has confirmed."""
+        if rank not in self.settings:
+            path, score = self.paths[rank]
+            chosen = self.chords(rank)
+            if self.polish:
+                # Polish this chord plan independently of competition with other ones.
+                # Its best voicing then matches rank zero of a later fixed_chords search.
+                fixed_frames = [Frame(f.tick, f.indices, f.hold, f.span_start, f.phrase_end,
+                                      f.final, {chord: f.choices[chord]})
+                                for f, (chord, _) in zip(self.frames, path)]
+                path, score = _search(self.project, fixed_frames, self.leading, [], False)
+            tracks = deepcopy(self.prepared)
+            for frame, (_, pitches) in zip(self.frames, path):
+                for part, index, pitch in zip(VOICES, frame.indices, pitches):
+                    if pitch != SILENT:
+                        tracks[part][index].pitch = pitch
+            name = ('Harmonization' if self.progressions else 'Voicing') + f' {rank + 1}'
+            self.settings[rank] = Variant(name=name, tracks=tracks, chords=chosen,
+                                          source=self.source, score=score)
+        return self.settings[rank]
+
+    def setting(self, rank):
+        """A copy the caller may rename, edit and save."""
+        return deepcopy(self.built(rank))
+
+
 def generate(project, *, fixed_chords=None, alternative=0):
     """Return ranked root-position SATB, preserving entered events and pitches.
 
@@ -345,27 +414,56 @@ def generate(project, *, fixed_chords=None, alternative=0):
     """
     if not isinstance(alternative, int) or alternative < 0:
         raise ValueError('The alternative rank must be a nonnegative whole number.')
-    table = _chord_table(project)
-    leading = table['V'][1]
-    tracks, starts, length = _prepare_tracks(project)
-    spans = _span_map(project, fixed_chords, length, table)
-    frames = _frames(project, tracks, starts, length, table, spans)
-    progression_search = fixed_chords is None
-    excluded = []
-    for _ in range(alternative + 1):
-        path, score = _search(project, frames, leading, excluded, progression_search)
-        excluded.append(tuple(item[0 if progression_search else 1] for item in path))
-    chosen = {frame.tick: chord for frame, (chord, _) in zip(frames, path) if frame.span_start}
-    if progression_search and any(not chord for chord in spans.values()):
-        # Polish this chord plan independently of competition with other ones.
-        # Its best voicing then matches rank zero of a later fixed_chords search.
-        fixed_frames = [Frame(f.tick, f.indices, f.hold, f.span_start, f.phrase_end,
-                              f.final, {chord: f.choices[chord]})
-                        for f, (chord, _) in zip(frames, path)]
-        path, score = _search(project, fixed_frames, leading, [], False)
-    for frame, (_, pitches) in zip(frames, path):
-        for part, index, pitch in zip(VOICES, frame.indices, pitches):
-            if pitch != SILENT:
-                tracks[part][index].pitch = pitch
-    name = ('Harmonization' if progression_search else 'Voicing') + f' {alternative + 1}'
-    return Variant(name=name, tracks=tracks, chords=chosen, source=project.fingerprint(), score=score)
+    ranking = _Ranking(project, fixed_chords)
+    if not ranking.reaches(alternative):
+        raise ranking.exhausted
+    return ranking.setting(alternative)
+
+
+# Recent rankings, newest last. The window runs one search at a time, so this
+# needs no lock.
+_REMEMBERED: dict[tuple, _Ranking] = {}
+
+
+def _ranking_for(project, fixed_chords):
+    spelled = tuple(note.spelling for part in VOICES for note in project.tracks.get(part, []))
+    grid = None if fixed_chords is None else tuple(sorted(fixed_chords.items()))
+    key = (project.fingerprint(), spelled, grid)
+    ranking = _REMEMBERED.get(key)
+    if ranking is None:
+        ranking = _Ranking(project, fixed_chords)
+        ranking.reaches(0)  # A score that cannot be set raises here and is not remembered.
+        while len(_REMEMBERED) >= 4:
+            del _REMEMBERED[next(iter(_REMEMBERED))]
+        _REMEMBERED[key] = ranking
+    return ranking
+
+
+def _sounding(variant):
+    """Rhythm and pitch only; a respelled note is still the same setting."""
+    return {part: [(note.duration, note.pitch, note.rest, note.tie) for note in notes]
+            for part, notes in variant.tracks.items()}
+
+
+def next_alternative(project, current, *, voicing):
+    """Return the setting ranked directly after `current`.
+
+    With voicing=True the ranks are voicings over current's chords; otherwise
+    they are chord plans. After the last distinct setting, or after
+    ALTERNATIVE_LIMIT alternatives, the preferred one comes round again. A
+    setting the search does not reproduce, such as a hand-edited one, is
+    answered with the preferred one.
+    """
+    ranking = _ranking_for(project, current.chords if voicing else None)
+    wanted = _sounding(current) if voicing else current.chords
+    rank = 0
+    while rank <= ALTERNATIVE_LIMIT and ranking.reaches(rank):
+        if (_sounding(ranking.built(rank)) if voicing else ranking.chords(rank)) == wanted:
+            if rank < ALTERNATIVE_LIMIT and ranking.reaches(rank + 1):
+                return ranking.setting(rank + 1)
+            if rank == 0 and ranking.exhausted is not None:
+                # The displayed setting is the only one there is.
+                raise ranking.exhausted
+            break
+        rank += 1
+    return ranking.setting(0)

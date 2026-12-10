@@ -13,8 +13,8 @@ from PySide6.QtWidgets import (
 )
 
 from .model import (
-    PPQ, VOICES, Event, Project, Variant, default_chords, degree, location,
-    note_name, parse_pitch,
+    PPQ, VOICES, Event, Project, Variant, chord_reach, default_chords, degree,
+    extend_chords, location, note_name, parse_pitch,
 )
 from .staff import StaffView
 
@@ -275,6 +275,8 @@ class Editor(QWidget):
         return _EditState.capture(self.project, self.voice, self.index)
 
     def _commit(self, before):
+        # A pinned chord grid keeps pace with the rhythm entered after it.
+        extend_chords(self.project, chord_reach(before.tracks, before.melody))
         self._past.append(before)
         if len(self._past) > 120:
             self._past.pop(0)

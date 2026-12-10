@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from .editor import Editor
-from .harmony import generate
+from .harmony import generate, next_alternative
 from .model import Project, load_project, location, note_name, parse_pitch, save_project
 from .playback import ArrangementDialog, Auditioner
 from .setup_dialog import NewProject, suggested_file
@@ -67,16 +67,10 @@ class HarmonyJob(QThread):
             if self.operation == "generate":
                 result = generate(self.project)
             else:
-                voicing = self.operation == "voicing"
-                chords = self.current.chords if voicing else None
-                # Alternate between the preferred solution and a different one, even
-                # when the user starts from an already-saved alternative.
-                def matches(candidate):
-                    return (candidate.tracks == self.current.tracks if voicing
-                            else candidate.chords == self.current.chords)
-                preferred = generate(self.project, fixed_chords=chords)
-                result = (generate(self.project, fixed_chords=chords, alternative=1)
-                          if matches(preferred) else preferred)
+                # Each request moves one rank on from the displayed setting and
+                # returns to the preferred one after the last.
+                result = next_alternative(self.project, self.current,
+                                          voicing=self.operation == "voicing")
             self.ready.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc) or type(exc).__name__)
@@ -306,7 +300,7 @@ class MainWindow(QMainWindow):
     def suggestion_ready(self, variant):
         self.candidate = variant
         self.refresh_views(("candidate", ""))
-        self.statusBar().showMessage("Suggestion ready. Play it or save a named version.")
+        self.statusBar().showMessage(f"{variant.name} ready. Play it or save a named version.")
 
     def suggestion_failed(self, message):
         self.statusBar().showMessage("The selected constraints need review.")

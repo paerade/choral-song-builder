@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 import hashlib
@@ -157,15 +158,39 @@ class Project:
     def bar_ticks(self) -> int:
         return self.numerator * 4 * PPQ // self.denominator
 
-    def fingerprint(self) -> str:
-        inputs = {
+    def _harmonic_inputs(self) -> dict:
+        return {
             "tonic": self.tonic, "mode": self.mode, "meter": [self.numerator, self.denominator],
             "pickup": self.pickup, "melody": self.melody, "chords": self.chords,
-            "phrases": self.phrases, "refrain": self.refrain,
-            "tracks": {v: [asdict(e) for e in events] for v, events in self.tracks.items()},
+            "phrases": self.phrases,
         }
-        encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+
+    def fingerprint(self) -> str:
+        """Identify the score revision a harmonization was made from.
+
+        Only what the harmonizer reads belongs here. The refrain marker and
+        the spelling of a pitch change the display and the MIDI markers, so
+        editing them leaves saved versions usable.
+        """
+        inputs = self._harmonic_inputs()
+        inputs["tracks"] = {v: [[e.duration, e.pitch, e.rest, e.tie] for e in events]
+                            for v, events in self.tracks.items()}
+        return _digest(inputs)
+
+    def legacy_fingerprints(self) -> set[str]:
+        """Revision hashes an earlier release would have written for this score.
+
+        They also covered the refrain marker and the spellings. A version made
+        before the refrain was marked hashed it as absent, so that is accepted too.
+        """
+        inputs = self._harmonic_inputs()
+        inputs["tracks"] = {v: [asdict(e) for e in events] for v, events in self.tracks.items()}
+        return {_digest({**inputs, "refrain": refrain}) for refrain in {self.refrain, None}}
+
+
+def _digest(inputs: dict) -> str:
+    encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def location(project: Project, tick: int) -> str:
@@ -184,8 +209,21 @@ def location(project: Project, tick: int) -> str:
     return f"{measure} · beat {label}"
 
 
+def _governing_track(tracks: dict[str, list[Event]], melody: str) -> list[Event]:
+    """The rhythm that decides where the harmony may change.
+
+    A sounding bass holds the root, so its attacks govern. An empty bass takes
+    the melody's rhythm during generation, so the melody stands in for it.
+    """
+    return tracks.get("B") or tracks.get(melody) or []
+
+
 def default_chords(project: Project) -> dict[int, str]:
-    """Offer beat-level changes in common meters; sustained bass notes remain intact."""
+    """Offer beat-level changes in common meters; sustained bass notes remain intact.
+
+    A beat inside a sustained note passes its change point to the next attack,
+    so a dotted quarter followed by an eighth may change chord on the eighth.
+    """
     length = project.length
     if length == 0:
         return {}
@@ -197,24 +235,54 @@ def default_chords(project: Project) -> dict[int, str]:
     while bar < length:
         starts.update(t for t in range(bar, bar + project.bar_ticks, beat) if 0 <= t < length)
         bar += project.bar_ticks
-    bass = project.tracks.get("B", [])
+    bass = _governing_track(project.tracks, project.melody)
     if bass:
-        attacks: set[int] = set()
+        attacks: list[int] = []
+        rests: list[tuple[int, int]] = []
         t = 0
-        for e in bass:
-            if not e.rest and not e.tie:
-                attacks.add(t)
-            t += e.duration
-        # A grid boundary in a bass rest is permissible; there is no held
-        # sounding root that would conflict with a new chord.
-        t = 0
-        eligible = set(attacks)
         for e in bass:
             if e.rest:
-                eligible.update(x for x in starts if t <= x < t + e.duration)
+                rests.append((t, t + e.duration))
+            elif not e.tie:
+                attacks.append(t)
             t += e.duration
-        starts = {0} | (starts & eligible)
+        placed = {0}
+        for tick in starts:
+            # A grid boundary in a bass rest is permissible; there is no held
+            # sounding root that would conflict with a new chord.
+            if any(first <= tick < last for first, last in rests):
+                placed.add(tick)
+                continue
+            following = bisect_left(attacks, tick)
+            if following < len(attacks):
+                placed.add(attacks[following])
+        starts = placed
     return {tick: "" for tick in sorted(starts)}
+
+
+def chord_reach(tracks: dict[str, list[Event]], melody: str) -> int:
+    """How far the rhythm that governs chord changes has been entered."""
+    track = _governing_track(tracks, melody)
+    if not track:
+        return max((sum(e.duration for e in events) for events in tracks.values()), default=0)
+    return sum(e.duration for e in track)
+
+
+def extend_chords(project: Project, covered: int) -> bool:
+    """Give an explicit grid suggested points for rhythm entered from `covered` on.
+
+    The grid becomes explicit when its first point is pinned. Notes entered
+    after that would otherwise have no change points, and the last chord would
+    be stretched across them. Points before `covered` belong to the user and
+    stay as they are.
+    """
+    if not project.chords:
+        return False
+    fresh = {tick: label for tick, label in default_chords(project).items()
+             if tick >= covered and tick not in project.chords}
+    if fresh:
+        project.chords = dict(sorted({**project.chords, **fresh}.items()))
+    return bool(fresh)
 
 
 def _integer(value, name: str, minimum: int = 0) -> int:
@@ -348,6 +416,12 @@ def load_project(path: str | Path) -> Project:
             data["variants"][name] = Variant(**v)
         project = Project(**data)
         validate_project(project)
+        # Files written before the revision hash changed keep their current versions.
+        if project.variants:
+            legacy, current = project.legacy_fingerprints(), project.fingerprint()
+            for variant in project.variants.values():
+                if variant.source in legacy:
+                    variant.source = current
         return project
     except (TypeError, AttributeError, KeyError) as exc:
         raise ValueError(f"Invalid project file: {exc}") from exc
