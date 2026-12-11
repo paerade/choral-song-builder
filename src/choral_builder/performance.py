@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .model import PPQ, VOICES, Project, Variant, phrase_starts, sections
+from .model import PPQ, VOICES, Project, Setting, phrase_starts, sections
 
 
 GREAT_PEDAL = "Allen R-230 · SAT Great, B Pedal"
@@ -78,19 +78,17 @@ def _routing(channels):
     return result
 
 
-def _source(project, variant, required_revision=None):
-    if isinstance(variant, str):
-        if variant not in project.variants:
-            raise ValueError(f"The saved harmonization “{variant}” is unavailable.")
-        variant = project.variants[variant]
-    if variant is None:
-        return project.tracks
-    if required_revision is not None and variant.source != required_revision:
-        raise ValueError(
-            f"“{variant.name}” belongs to an earlier score revision. "
-            "Generate or select a harmonization for the current score."
-        )
-    return variant.tracks
+def _source(project, choice):
+    """The four voices to play: a harmonization or its name, ready-made tracks, or None for the melody alone."""
+    if choice is None:
+        return project.melody_only()
+    if isinstance(choice, dict):
+        return choice
+    if isinstance(choice, str):
+        if choice not in project.settings:
+            raise ValueError(f"The harmonization “{choice}” is unavailable.")
+        choice = project.settings[choice]
+    return project.tracks(choice)
 
 
 def _notes_for_track(events):
@@ -115,7 +113,7 @@ def _notes_for_track(events):
 def _holds(project):
     """The tick span each fermata stretches, with its factor. A tied note is held whole."""
     spans = []
-    events = project.tracks.get(project.melody, [])
+    events = project.tune
     tick = 0
     for index, event in enumerate(events):
         factor = project.fermatas.get(tick)
@@ -132,7 +130,7 @@ def _holds(project):
 
 def _append_section(notes, held, tracks, channels, first, last, offset, holds=()):
     for voice in VOICES:
-        for start, end, pitch in _notes_for_track(tracks[voice]):
+        for start, end, pitch in _notes_for_track(tracks.get(voice, [])):
             if start >= last:
                 break
             if end > first:
@@ -193,10 +191,10 @@ def _make_performance(project, notes, duration, markers, channels, held=()):
                        tuple(sorted(changes.items())))
 
 
-def compile_excerpt(project: Project, variant: Variant | None = None, start: int = 0,
+def compile_excerpt(project: Project, choice: Setting | str | dict | None = None, start: int = 0,
                     end: int | None = None, channels=None) -> Performance:
     channels = _routing(channels)
-    tracks = _source(project, variant)
+    tracks = _source(project, choice)
     length = max((sum(event.duration for event in track) for track in tracks.values()), default=0)
     end = length if end is None else end
     if not 0 <= start < end <= length:
@@ -207,24 +205,24 @@ def compile_excerpt(project: Project, variant: Variant | None = None, start: int
 
 
 def stanza_rows(project: Project, stanzas) -> list[dict]:
-    """Each stanza as {'variant', 'refrains', 'refrain_variant'}.
+    """Each stanza as {'setting', 'refrains', 'refrain_setting'}.
 
-    A bare harmonization name (or None for the entered parts) is the short
+    A bare harmonization name (or None for the melody alone) is the short
     form: that stanza with the refrain, if the score has one, played once.
     """
     has_refrain = sections(project)["refrain"] is not None
     rows = []
     for item in stanzas:
         if isinstance(item, dict):
-            variant = item.get("variant")
+            setting = item.get("setting")
             refrains = item.get("refrains", 1)
-            refrain_variant = item.get("refrain_variant", variant)
+            refrain_setting = item.get("refrain_setting", setting)
         else:
-            variant, refrains, refrain_variant = item, 1, item
+            setting, refrains, refrain_setting = item, 1, item
         if type(refrains) is not int or not 0 <= refrains <= MAX_REFRAINS:
             raise ValueError(f"Play the refrain between 0 and {MAX_REFRAINS} times after a stanza.")
-        rows.append({"variant": variant, "refrains": refrains if has_refrain else 0,
-                     "refrain_variant": refrain_variant})
+        rows.append({"setting": setting, "refrains": refrains if has_refrain else 0,
+                     "refrain_setting": refrain_setting})
     return rows
 
 
@@ -254,7 +252,7 @@ def introduction_ranges(project: Project, kind: str) -> list[tuple[int, int]]:
     return [(first[0], end)] if first[1] >= last[0] else [first, last]
 
 
-def compile_arrangement(project: Project, *, intro="none", intro_variant=None,
+def compile_arrangement(project: Project, *, intro="none", intro_setting=None,
                         stanzas=(None,), channels=None) -> Performance:
     channels = _routing(channels)
     if not stanzas or len(stanzas) > 99:
@@ -264,18 +262,17 @@ def compile_arrangement(project: Project, *, intro="none", intro_variant=None,
     parts = sections(project)
     plan = []  # (marker or None, tick range, harmonization)
     for index, span in enumerate(introduction_ranges(project, intro)):
-        plan.append((None if index else "Introduction", span, intro_variant))
+        plan.append((None if index else "Introduction", span, intro_setting))
     for number, row in enumerate(stanza_rows(project, stanzas), 1):
-        plan.append((f"Stanza {number}", parts["stanza"], row["variant"]))
+        plan.append((f"Stanza {number}", parts["stanza"], row["setting"]))
         for time in range(row["refrains"]):
             again = f" {time + 1}" if row["refrains"] > 1 else ""
-            plan.append((f"Stanza {number} - Refrain{again}", parts["refrain"], row["refrain_variant"]))
+            plan.append((f"Stanza {number} - Refrain{again}", parts["refrain"], row["refrain_setting"]))
     notes, held, markers = [], [], []
     offset = 0
-    fingerprint = project.fingerprint()
     holds = _holds(project)
     for label, (first, last), choice in plan:
-        tracks = _source(project, choice, fingerprint)
+        tracks = _source(project, choice)
         if label:
             markers.append((offset, label))
         _append_section(notes, held, tracks, channels, first, last, offset, holds)

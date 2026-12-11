@@ -8,6 +8,8 @@ from choral_builder.harmony import generate
 from choral_builder.model import Event, PPQ, Project, VOICES, load_project
 from choral_builder.theory import PRIMARY, chord_tones, display, parse_label, recognise, symbol, triads
 
+from helpers import problem, score
+
 
 def chords_of(*columns, key=("C", "major"), labels=None, lengths=None):
     """A project and four tracks from columns of (S, A, T, B) pitches, one per beat."""
@@ -56,10 +58,8 @@ class NamingTests(unittest.TestCase):
 
     def test_any_triad_can_be_pinned_and_is_voiced_in_root_position(self):
         project = Project(name="Pins")
-        project.tracks["S"] = [Event(PPQ, pitch) for pitch in (72, 72, 74, 79, 77, 76, 74, 72)]
         pins = ["I", "vi", "ii", "iii", "IV", "vi", "vii°", "I"]
-        project.chords = {i * PPQ: name for i, name in enumerate(pins)}
-        result = generate(project)
+        result = generate(problem((72, 72, 74, 79, 77, 76, 74, 72), pins))
         self.assertEqual(list(result.chords.values()), pins)
         table = triads(project)
         for i, name in enumerate(pins):
@@ -72,30 +72,25 @@ class NamingTests(unittest.TestCase):
     def test_unpinned_points_keep_to_the_primary_triads(self):
         for tonic, mode, tune in (("C", "major", (72, 74, 76, 77, 79, 77, 74, 72)),
                                   ("A", "minor", (69, 71, 72, 74, 76, 74, 71, 69))):
-            project = Project(name="Auto", tonic=tonic, mode=mode)
-            project.tracks["S"] = [Event(PPQ, pitch) for pitch in tune]
-            self.assertTrue(set(generate(project).chords.values()) <= set(PRIMARY[mode]))
+            result = generate(problem(tune, tonic=tonic, mode=mode))
+            self.assertTrue(set(result.chords.values()) <= set(PRIMARY[mode]))
 
     def test_minor_keys_offer_natural_and_raised_seventh_chords(self):
-        project = Project(name="Modal", tonic="A", mode="minor")
-        project.tracks["S"] = [Event(PPQ, pitch) for pitch in (72, 74, 72, 71, 69)]
-        project.chords = dict(zip(range(0, 5 * PPQ, PPQ), ["i", "VII", "III", "V", "i"]))
-        result = generate(project)
+        result = generate(problem((72, 74, 72, 71, 69), ["i", "VII", "III", "V", "i"], tonic="A", mode="minor"))
         self.assertEqual(result.tracks["B"][1].pitch % 12, 7)   # G natural under VII.
         self.assertIn(8, {result.tracks[v][3].pitch % 12 for v in VOICES})  # G sharp in V.
 
 
 class RangeTests(unittest.TestCase):
     def test_low_melody_note_is_a_warning_and_no_longer_blocks_generation(self):
-        project = Project(name="Low")
-        project.tracks["S"] = [Event(PPQ, pitch) for pitch in (60, 59, 60, 62)]
-        found = range_findings(project, project.tracks)
+        project = score((60, 59, 60, 62), name="Low")
+        found = range_findings(project, project.tracks())
         self.assertEqual([(f.rule, f.severity, f.tick, f.voices) for f in found],
                          [("range", WARNING, PPQ, ("S",))])
         self.assertIn("Soprano B3 lies below the recommended range C4–A5", describe(project, found[0]))
         self.assertTrue(describe(project, found[0]).startswith("m. 1 · beat 2"))
-        result = generate(project)
-        self.assertEqual(result.tracks["S"], project.tracks["S"])
+        result = generate(problem((60, 59, 60, 62)))
+        self.assertEqual(result.tracks["S"], project.tune)
         # Generated voices still keep to their own ranges.
         self.assertEqual({f.voices for f in range_findings(project, result.tracks)}, {("S",)})
 
@@ -116,8 +111,9 @@ class PartWritingTests(unittest.TestCase):
 
     def test_bundled_example_has_no_errors(self):
         example = load_project(Path(model.__file__).with_name("data") / "morning_response.choral.json")
-        for variant in example.variants.values():
-            self.assertEqual(rules(example, variant.tracks, variant.chords, ERROR), set(), variant.name)
+        self.assertEqual(len(example.settings), 2)
+        for setting in example.settings.values():
+            self.assertEqual(rules(example, example.tracks(setting), setting.chords, ERROR), set(), setting.name)
 
     def test_parallel_and_contrary_perfect_intervals(self):
         project, tracks, _ = chords_of((72, 69, 60, 53), (74, 71, 62, 55))
@@ -194,10 +190,8 @@ class PartWritingTests(unittest.TestCase):
         self.assertEqual(messages, ["Bass leaps a seventh (F3 to G2)."])
         project, tracks, _ = chords_of((60, 64, 60, 48), (77, 64, 60, 48))   # The tune itself may leap.
         self.assertNotIn("leap", rules(project, tracks))
-        project = Project(name="Open")
-        project.tracks["S"] = [Event(PPQ, 72)]
-        project.tracks["A"] = [Event(PPQ)]
-        found = [f for f in audit(project, project.tracks) if f.rule == "unpitched"]
+        project = score([72], voices={"A": [None]}, name="Open")
+        found = [f for f in audit(project, project.tracks()) if f.rule == "unpitched"]
         self.assertEqual([f.message for f in found], ["Alto has 1 note without a pitch."])
 
     def test_findings_come_in_score_order_with_errors_first(self):

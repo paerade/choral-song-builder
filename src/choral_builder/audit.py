@@ -331,7 +331,11 @@ def _progression(score: _Score):
                       f"{label} moves to {following}; a dominant normally resolves to the tonic or to vi.")
     if not labelled:
         return
-    ends = [tick for tick in score.project.phrases if 0 < tick < score.length] + [score.length]
+    # A section starts a phrase too, so the end of an introduction or a stanza is a cadence.
+    marks = {*score.project.phrases, score.project.intro_end}
+    if score.project.refrain is not None:
+        marks.add(score.project.refrain)
+    ends = sorted(tick for tick in marks if 0 < tick < score.length) + [score.length]
     points = [tick for tick, _ in labelled]
     for end in ends:
         index = bisect_right(points, end - 1) - 1

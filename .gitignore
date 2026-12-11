@@ -17,5 +17,6 @@ Claude outputs/
 Thumbs.db
 desktop.ini
 
-# Interrupted saves
+# Interrupted saves, and originals kept when a score is upgraded
 *.tmp
+*.bak

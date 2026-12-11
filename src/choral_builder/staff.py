@@ -1,4 +1,9 @@
-"""Four aligned concert-pitch voices, displayed with octave-transposing tenor clef."""
+"""Four aligned concert-pitch voices, displayed with octave-transposing tenor clef.
+
+The view shows the displayed harmonization. A pending suggestion is drawn over
+it in a second colour, and only where it differs, so the score itself looks
+the same before and after the preview.
+"""
 from bisect import bisect_right
 from dataclasses import dataclass
 import re
@@ -16,9 +21,12 @@ GUIDE = QColor("#94a19b")
 MUTED = QColor("#5c6d66")
 TEAL = QColor("#176856")
 ALERT = QColor("#c0504d")
+PREVIEW = QColor("#1f5fd0")   # Notes and chords of a suggestion that is not part of the score yet.
 PAPER = QColor("#fffefa")
 ROW = 107
-FIRST_TOP = 89
+FIRST_TOP = 105
+MIN_TOP = 100
+CHORD_ROW = 54                # Baseline of the chord labels; a suggestion's labels sit one row below.
 SPACE = 9
 LABELS = {"S": "Soprano", "A": "Alto", "T": "Tenor", "B": "Bass"}
 MAJOR_KEYS = "Cb Gb Db Ab Eb Bb F C G D A E B F# C#".split()
@@ -30,10 +38,11 @@ VALUES = sorted([(base, base, False) for base in BASES] +
                 [(base * 3 // 2, base, True) for base in BASES], reverse=True)
 
 
-def _font(size, bold=False):
+def _font(size, bold=False, underline=False):
     font = QFont()
     font.setPixelSize(size)
     font.setBold(bold)
+    font.setUnderline(underline)
     return font
 
 
@@ -92,6 +101,7 @@ class _Glyph:
     tied: bool
     degree: str
     fermata: float = 0.0
+    locked: bool = False
 
 
 class _Paper(QWidget):
@@ -107,17 +117,28 @@ class _Paper(QWidget):
         self.content_width = 760
         self.first_top = FIRST_TOP
         self.row_gap = ROW
-        self.setMinimumHeight(78 + 3 * 75 + 60)
+        self.setMinimumHeight(MIN_TOP + 3 * 75 + 60)
 
-    def rebuild(self, project, variant):
+    def rebuild(self, project, proposal=None):
         self.project = project
         self.glyphs = {v: [] for v in VOICES}
+        self.ghosts = {v: [] for v in VOICES}
         self.starts = {v: [] for v in VOICES}
         if project is None:
             self.update()
             return
-        tracks = (variant or project).tracks
-        self.chords = {int(t): display(project, n) for t, n in (variant or project).chords.items() if n}
+        setting = project.setting
+        tracks = project.tracks()
+        self.chords = {int(t): display(project, n) for t, n in setting.chords.items() if n}
+        self.pinned = set(setting.pinned)
+        # What a pending suggestion would change among the chords: tick -> (label, pinned).
+        self.proposed = {}
+        if proposal is not None:
+            for tick in sorted(set(setting.chords) | set(proposal.chords)):
+                new, old = proposal.chords.get(tick) or "", setting.chords.get(tick) or ""
+                pin = tick in proposal.pinned
+                if new != old or (new and pin != (tick in self.pinned)):
+                    self.proposed[tick] = (display(project, new) if new else "–", pin)
         self.markers = {int(t): f"Phrase {i + 1}" for i, t in enumerate(sorted(project.phrases))}
         # A section name replaces the phrase number it coincides with.
         parts = sections(project)
@@ -126,8 +147,7 @@ class _Paper(QWidget):
             self.markers[parts["stanza"][0]] = "Stanza"
         if parts["refrain"] is not None:
             self.markers[parts["refrain"][0]] = "Refrain"
-        fermatas = project.fermatas
-        self.key_count, signature = _key(project.tonic, project.mode)
+        self.key_count, self.signature = _key(project.tonic, project.mode)
         self.gutter = 140 + 7 * abs(self.key_count)
         actual = max((sum(e.duration for e in seq) for seq in tracks.values()), default=0)
         bar = max(1, project.bar_ticks)
@@ -137,46 +157,15 @@ class _Paper(QWidget):
             self.bars.append(self.bars[-1] + bar)
         stop = self.bars[-1]
         points = set(self.bars) | {t for t in self.chords if 0 <= t <= stop}
+        points.update(t for t in self.proposed if 0 <= t <= stop)
         points.update(t for t in self.markers if 0 <= t <= stop)
         for voice in VOICES:
-            now = 0
-            states = {}
-            previous_bar = -1
-            for i, event in enumerate(tracks.get(voice, [])):
-                self.starts[voice].append(now)
-                end = now + event.duration
-                at = now
-                pitch = event.pitch if not event.rest else None
-                if pitch is not None:
-                    letter, alter, octave = _spelled(pitch, event.spelling, project.tonic, project.mode)
-                    step = (octave + int(voice == "T")) * 7 + LETTERS.index(letter)
-                else:
-                    step = (2 * 7 + 4 if voice == "B" else 4 * 7 + 2) + 4
-                while at < end:
-                    measure = bisect_right(self.bars, at) - 1
-                    if measure != previous_bar:
-                        states = {}
-                        previous_bar = measure
-                    boundary = min(end, self.bars[measure + 1])
-                    for value, base, dotted in _symbols(boundary - at):
-                        continued = bool((at > now or event.tie) and not event.rest)
-                        sign = ""
-                        label = ""
-                        if pitch is not None and not continued:
-                            active = states.get((letter, octave), signature.get(letter, 0))
-                            if alter != active:
-                                sign = {0: "♮", 1: "♯", -1: "♭", 2: "♯♯", -2: "♭♭"}.get(alter, "")
-                            states[(letter, octave)] = alter
-                            if voice == project.melody:
-                                spelled = letter + ("#" * alter if alter >= 0 else "b" * -alter) + str(octave)
-                                label = str(degree(pitch, project.tonic, project.mode, spelled))
-                        hold = fermatas.get(now, 0.0) if voice == project.melody and at == now else 0.0
-                        self.glyphs[voice].append(_Glyph(at, at + value, i, base, dotted, event.rest,
-                                                         pitch, step, sign, continued, label, hold))
-                        points.add(at)
-                        points.add(at + value)
-                        at += value
-                now = end
+            self.glyphs[voice], self.starts[voice] = self._engrave(voice, tracks.get(voice, []), points)
+        if proposal is not None:
+            for voice, events in proposal.voices.items():
+                written = {g.tick: g.pitch for g in self.glyphs[voice]}
+                self.ghosts[voice] = [g for g in self._engrave(voice, events, points, plain=True)[0]
+                                      if g.pitch is not None and written.get(g.tick) != g.pitch]
         self.ticks = sorted(points)
         self.xs = [float(self.gutter + 23)]
         bars = set(self.bars)
@@ -184,8 +173,9 @@ class _Paper(QWidget):
             room = 21
             if left in self.markers:
                 room = max(room, 7 * len(self.markers[left]) + 12)
-            if left in self.chords:
-                room = max(room, min(100, 7 * len(self.chords[left]) + 9))
+            for label in (self.chords.get(left), self.proposed.get(left, ("",))[0]):
+                if label:
+                    room = max(room, min(100, 7 * len(label) + 9))
             gap = max(room, (right - left) / PPQ * 43)
             self.xs.append(self.xs[-1] + gap + (14 if right in bars else 0))
         self.coords = dict(zip(self.ticks, self.xs))
@@ -194,12 +184,63 @@ class _Paper(QWidget):
         self.updateGeometry()
         self.update()
 
+    def _engrave(self, voice, events, points, plain=False):
+        """The symbols for one voice and the tick each event starts at.
+
+        Notes are cut at barlines. `points` collects every tick that needs a
+        horizontal position. A plain voice carries no scale degrees, fermatas
+        or lock marks; that is how a suggestion is drawn.
+        """
+        project = self.project
+        melody = voice == project.melody and not plain
+        glyphs, starts = [], []
+        now = 0
+        states = {}
+        previous_bar = -1
+        for i, event in enumerate(events):
+            starts.append(now)
+            end = now + event.duration
+            at = now
+            pitch = event.pitch if not event.rest else None
+            if pitch is not None:
+                letter, alter, octave = _spelled(pitch, event.spelling, project.tonic, project.mode)
+                step = (octave + int(voice == "T")) * 7 + LETTERS.index(letter)
+            else:
+                step = (2 * 7 + 4 if voice == "B" else 4 * 7 + 2) + 4
+            while at < end:
+                measure = bisect_right(self.bars, at) - 1
+                if measure != previous_bar:
+                    states = {}
+                    previous_bar = measure
+                boundary = min(end, self.bars[measure + 1])
+                for value, base, dotted in _symbols(boundary - at):
+                    continued = bool((at > now or event.tie) and not event.rest)
+                    sign = ""
+                    label = ""
+                    if pitch is not None and not continued:
+                        active = states.get((letter, octave), self.signature.get(letter, 0))
+                        if alter != active:
+                            sign = {0: "♮", 1: "♯", -1: "♭", 2: "♯♯", -2: "♭♭"}.get(alter, "")
+                        states[(letter, octave)] = alter
+                        if melody:
+                            spelled = letter + ("#" * alter if alter >= 0 else "b" * -alter) + str(octave)
+                            label = str(degree(pitch, project.tonic, project.mode, spelled))
+                    hold = project.fermatas.get(now, 0.0) if melody and at == now else 0.0
+                    glyphs.append(_Glyph(at, at + value, i, base, dotted, event.rest, pitch, step, sign,
+                                         continued, label, hold,
+                                         event.locked and not plain and not continued))
+                    points.add(at)
+                    points.add(at + value)
+                    at += value
+            now = end
+        return glyphs, starts
+
     def sizeHint(self):
         return QSize(self.content_width, FIRST_TOP + 3 * ROW + 65)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.first_top = min(FIRST_TOP, max(78, self.height() - 3 * 75 - 60))
+        self.first_top = min(FIRST_TOP, max(MIN_TOP, self.height() - 3 * 75 - 60))
         self.row_gap = min(ROW, max(75, (self.height() - self.first_top - 60) // 3))
 
     def _step_y(self, voice, step, top):
@@ -365,8 +406,9 @@ class _Paper(QWidget):
                 p.setBrush(ink)
                 p.drawEllipse(QPointF(x - 3 + dx, yy), 1.6, 1.6)
 
-    def _draw_glyph(self, p, voice, top, glyph, x):
-        ink = INK if glyph.rest or glyph.pitch is not None else QColor("#749089")
+    def _draw_glyph(self, p, voice, top, glyph, x, ink=None):
+        if ink is None:
+            ink = INK if glyph.rest or glyph.pitch is not None else QColor("#749089")
         middle = top + 2 * SPACE
         y = self._step_y(voice, glyph.step, top)
         if glyph.rest:
@@ -420,6 +462,16 @@ class _Paper(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(ink)
             p.drawEllipse(QPointF(x + 9.5, dot_y), 1.55, 1.55)
+        if glyph.locked:
+            # A small padlock under the note: set by hand, kept by the harmonizer.
+            shackle = QPainterPath(QPointF(x + 7.6, y + 8))
+            shackle.cubicTo(x + 7.6, y + 4.2, x + 11.4, y + 4.2, x + 11.4, y + 8)
+            p.setPen(QPen(TEAL, 1.1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(shackle)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(TEAL)
+            p.drawRect(QRectF(x + 6.5, y + 7.5, 6, 4.5))
         label_top = min(top - 27, y - (21 if y <= middle else 47))
         if glyph.degree:
             p.setFont(_font(12, True))
@@ -474,14 +526,36 @@ class _Paper(QWidget):
             if x is not None and visible_left - 50 <= x <= right:
                 p.setPen(TEAL)
                 p.drawText(QPointF(x, 34), label)
-        p.setFont(_font(15, True))
         for tick, label in self.chords.items():
             x = self.coords.get(tick)
             if x is not None and visible_left - 70 <= x <= right:
+                # A chord the user chose is underlined; the harmonizer keeps it.
+                p.setFont(_font(15, True, tick in self.pinned))
                 p.setPen(ALERT if label == UNKNOWN else INK)
-                p.drawText(QPointF(x - 4, 54), label)
+                p.drawText(QPointF(x - 4, CHORD_ROW), label)
+        for tick, (label, pin) in self.proposed.items():
+            x = self.coords.get(tick)
+            if x is not None and visible_left - 70 <= x <= right:
+                p.setFont(_font(14, True, pin))
+                p.setPen(PREVIEW)
+                p.drawText(QPointF(x - 4, CHORD_ROW + 15), label)
         for row, voice in enumerate(VOICES):
             top = self.first_top + row * self.row_gap
+            written = {g.tick: g for g in self.glyphs[voice]}
+            previous = None
+            for g in self.ghosts[voice]:
+                x = self.coords[g.tick]
+                if x > right + 32:
+                    break
+                if x >= visible_left - 26:
+                    beside = written.get(g.tick)
+                    # Next to a note it would sit on or touch, the suggested note moves aside.
+                    if beside is not None and beside.pitch is not None and abs(beside.step - g.step) <= 1:
+                        x += 11
+                    self._draw_glyph(p, voice, top, g, x, PREVIEW)
+                    if previous is not None and g.tied:
+                        self._tie(p, voice, top, previous, g, PREVIEW)
+                previous = g
             previous = None
             for g in self.glyphs[voice]:
                 x = self.coords[g.tick]
@@ -501,7 +575,7 @@ class _Paper(QWidget):
                 previous = g
         self._draw_header(p, left)
 
-    def _tie(self, p, voice, top, previous, current):
+    def _tie(self, p, voice, top, previous, current, ink=INK):
         if previous.rest or previous.pitch != current.pitch:
             return
         y = self._step_y(voice, previous.step, top)
@@ -516,7 +590,7 @@ class _Paper(QWidget):
         path = QPainterPath(QPointF(x1, y))
         path.quadTo(middle, y + height, x2, y)
         path.quadTo(middle, y + height + side * 2.2, x1, y)
-        p.fillPath(path, INK)
+        p.fillPath(path, ink)
 
     def mousePressEvent(self, event):
         if self.project is None or event.button() != Qt.MouseButton.LeftButton:
@@ -550,8 +624,9 @@ class StaffView(QScrollArea):
         self.setWidget(self.canvas)
         self.horizontalScrollBar().valueChanged.connect(lambda _: self.canvas.update())
 
-    def set_score(self, project, variant=None):
-        self.canvas.rebuild(project, variant)
+    def set_score(self, project, proposal=None):
+        """Show the displayed harmonization of a project, with a pending suggestion over it."""
+        self.canvas.rebuild(project, proposal)
 
     def set_selection(self, voice, index):
         canvas = self.canvas

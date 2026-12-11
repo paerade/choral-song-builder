@@ -99,9 +99,10 @@ class Auditioner(QObject):
         self.pending = b""
         self._bytes_per_frame = 0
 
-    def play(self, project, variant=None, start=0, end=None):
+    def play(self, project, choice=None, start=0, end=None):
+        """Play a harmonization, its name or four ready-made tracks; None plays the melody alone."""
         try:
-            performance = compile_excerpt(project, variant, start, end)
+            performance = compile_excerpt(project, choice, start, end)
         except ValueError as exc:
             self.stop()
             self.error.emit(str(exc))
@@ -198,11 +199,10 @@ class ArrangementDialog(QDialog):
         self.resize(740, 620)
         self.player = Auditioner(self)
         settings = project.arrangement
-        self.revision = project.fingerprint()
         parts = sections(project)
         self.has_refrain = parts["refrain"] is not None
-        variants = [name for name, item in project.variants.items() if item.source == self.revision]
-        self.default_variant = variants[0] if variants else None
+        # Until the user chooses otherwise, everything plays the harmonization on screen.
+        self.default_setting = project.active
         self._rows = self._saved_rows(settings.get("stanzas"))
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -216,12 +216,12 @@ class ArrangementDialog(QDialog):
         # A written introduction is the natural choice until the user picks another.
         fallback = "written" if parts["introduction"] is not None else "none"
         self.intro.setCurrentIndex(max(0, self.intro.findData(settings.get("intro", fallback))))
-        self.intro_variant = self._variant_box(settings.get("intro_variant", self.default_variant))
+        self.intro_setting = self._setting_box(settings.get("intro_setting", self.default_setting))
         self.count = QSpinBox()
         self.count.setRange(1, 99)
         self.count.setValue(len(self._rows))
         form_layout.addRow("Introduction", self.intro)
-        form_layout.addRow("Introduction harmonization", self.intro_variant)
+        form_layout.addRow("Introduction harmonization", self.intro_setting)
         form_layout.addRow("Number of stanzas", self.count)
         layout.addWidget(form)
         self.table = QTableWidget(0, 4)
@@ -290,32 +290,29 @@ class ArrangementDialog(QDialog):
         self.finished.connect(lambda _: self.player.stop())
 
     def _saved_rows(self, saved):
-        """Stanza rows from the project. Older files list one harmonization name per stanza."""
+        """Stanza rows from the project. A bare harmonization name stands for a whole row."""
         rows = []
-        for item in (saved if isinstance(saved, list) and saved else [self.default_variant]):
+        for item in (saved if isinstance(saved, list) and saved else [self.default_setting]):
             if isinstance(item, dict):
-                row = {"variant": item.get("variant"), "refrains": item.get("refrains", 1)}
+                row = {"setting": item.get("setting"), "refrains": item.get("refrains", 1)}
                 if type(row["refrains"]) is not int:
                     row["refrains"] = 1
-                if "refrain_variant" in item:
-                    row["refrain_variant"] = item["refrain_variant"]
+                if "refrain_setting" in item:
+                    row["refrain_setting"] = item["refrain_setting"]
             else:
-                row = {"variant": item, "refrains": 1}
+                row = {"setting": item, "refrains": 1}
             rows.append(row)
         return rows
 
-    def _variant_box(self, selected, follows_stanza=None):
+    def _setting_box(self, selected, follows_stanza=None):
         """Harmonization choices. For a refrain, the first entry follows the stanza's choice."""
         combo = QComboBox()
         if follows_stanza is not None:
             combo.addItem("Same as the stanza", None)
         first = combo.count()
-        combo.addItem("Entered parts", None)
-        for name, variant in self.project.variants.items():
-            label = name if variant.source == self.revision else f"{name} (earlier revision)"
-            combo.addItem(label, name)
-            if variant.source != self.revision:
-                combo.model().item(combo.count() - 1).setEnabled(False)
+        combo.addItem("Melody only", None)
+        for name in self.project.settings:
+            combo.addItem(name, name)
         if follows_stanza:
             index = 0
         elif selected is None:
@@ -330,14 +327,14 @@ class ArrangementDialog(QDialog):
         return combo
 
     def _update_intro(self):
-        self.intro_variant.setEnabled(self.intro.currentData() != "none")
+        self.intro_setting.setEnabled(self.intro.currentData() != "none")
 
     def _row(self, index):
-        row = {"variant": self.table.cellWidget(index, 1).currentData(),
+        row = {"setting": self.table.cellWidget(index, 1).currentData(),
                "refrains": self.table.cellWidget(index, 2).value()}
         refrain = self.table.cellWidget(index, 3)
         if refrain.currentIndex() > 0:  # Entry 0 is "Same as the stanza".
-            row["refrain_variant"] = refrain.currentData()
+            row["refrain_setting"] = refrain.currentData()
         return row
 
     def _update_stanzas(self):
@@ -346,20 +343,20 @@ class ArrangementDialog(QDialog):
             self._rows[index] = self._row(index)
         count = self.count.value()
         while len(self._rows) < count:
-            self._rows.append({"variant": self.default_variant, "refrains": 1})
+            self._rows.append({"setting": self.default_setting, "refrains": 1})
         self.table.setRowCount(count)
         for index in range(old_count, count):
             row = self._rows[index]
             self.table.setItem(index, 0, QTableWidgetItem(f"Stanza {index + 1}"))
-            self.table.setCellWidget(index, 1, self._variant_box(row["variant"]))
+            self.table.setCellWidget(index, 1, self._setting_box(row["setting"]))
             times = QSpinBox()
             times.setRange(0, MAX_REFRAINS)
             times.setValue(row["refrains"])
             times.setSuffix(" ×")
             times.setAccessibleName(f"Refrains after stanza {index + 1}")
             self.table.setCellWidget(index, 2, times)
-            self.table.setCellWidget(index, 3, self._variant_box(
-                row.get("refrain_variant"), follows_stanza="refrain_variant" not in row))
+            self.table.setCellWidget(index, 3, self._setting_box(
+                row.get("refrain_setting"), follows_stanza="refrain_setting" not in row))
 
     def _apply_preset(self, name):
         if name in PRESETS:
@@ -377,7 +374,7 @@ class ArrangementDialog(QDialog):
         self.preset.blockSignals(False)
 
     def _settings(self):
-        return dict(intro=self.intro.currentData(), intro_variant=self.intro_variant.currentData(),
+        return dict(intro=self.intro.currentData(), intro_setting=self.intro_setting.currentData(),
                     stanzas=[self._row(index) for index in range(self.table.rowCount())],
                     channels={voice: box.value() for voice, box in self.channel_boxes.items()})
 

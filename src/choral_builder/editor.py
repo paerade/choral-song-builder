@@ -1,9 +1,13 @@
-"""Keyboard-first source-score editor. Previewing a variant never edits the source."""
+"""Keyboard-first editor for the displayed harmonization.
+
+The editor shows the melody with one harmonization around it and passes every
+change to the session, which owns the score and its undo history. While a
+suggestion is pending the score cannot be edited; it is shown in a second
+colour until the window accepts or rejects it.
+"""
 
 from __future__ import annotations
 
-from copy import deepcopy
-from dataclasses import dataclass
 from fractions import Fraction
 
 from PySide6.QtCore import QEvent, Qt, Signal
@@ -13,10 +17,10 @@ from PySide6.QtWidgets import (
 )
 
 from .model import (
-    FERMATA_DEFAULT, FERMATA_RANGE, PPQ, VOICES, Event, Project, Variant, chord_reach,
-    default_chords, degree, delete_slot, event_starts, extend_chords, insert_slot, location,
-    note_name, parse_pitch, trim_marks,
+    FERMATA_DEFAULT, FERMATA_RANGE, PPQ, VOICES, default_chords, degree, location, note_name,
+    parse_pitch,
 )
+from .session import PENDING, Refused, Session
 from .staff import StaffView
 from .theory import triads
 
@@ -37,60 +41,24 @@ def _duration_name(ticks: int) -> str:
     return f"{Fraction(ticks, PPQ)} quarter notes"
 
 
-def _button(label, action, layout):
+def _button(label, action, layout, tip=None):
     button = QPushButton(label)
     button.clicked.connect(action)
+    if tip:
+        button.setToolTip(tip)
     layout.addWidget(button)
     return button
 
 
-@dataclass
-class _Selection:
-    voice: str
-    index: int
-
-
-@dataclass
-class _EditState:
-    tracks: dict
-    chords: dict
-    phrases: list
-    refrain: int | None
-    melody: str
-    intro_end: int
-    fermatas: dict
-    selection: _Selection
-
-    @classmethod
-    def capture(cls, project, voice, index):
-        return cls(
-            deepcopy(project.tracks), project.chords.copy(), project.phrases.copy(),
-            project.refrain, project.melody, project.intro_end, project.fermatas.copy(),
-            _Selection(voice, index),
-        )
-
-    def restore(self, project):
-        project.tracks = deepcopy(self.tracks)
-        project.chords = self.chords.copy()
-        project.phrases = self.phrases.copy()
-        project.refrain = self.refrain
-        project.melody = self.melody
-        project.intro_end = self.intro_end
-        project.fermatas = self.fermatas.copy()
-
-
 class Editor(QWidget):
-    changed = Signal()
-    source_requested = Signal()
+    changed = Signal()            # The score was edited.
+    task_requested = Signal(object)  # A chord edit needs notes found for it; the window runs the search.
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.project = None
-        self.variant = None
+        self.session = None
         self.voice = "S"
         self.index = 0
-        self._past = []
-        self._future = []
         self._position = 0
         self._octaves = {"S": 4, "A": 4, "T": 3, "B": 3}
 
@@ -103,22 +71,13 @@ class Editor(QWidget):
         for voice in VOICES:
             self.voice_box.addItem(NAMES[voice], voice)
         top.addWidget(self.voice_box)
-        self.melody_button = _button("Use as melody", self._use_as_melody, top)
+        self.melody_button = _button("Move melody here", self._move_melody, top,
+                                     "Have the active voice carry the melody")
         self.melody_label = QLabel()
         top.addWidget(self.melody_label)
         top.addStretch()
         self.undo_button = _button("Undo", self.undo, top)
         self.redo_button = _button("Redo", self.redo, top)
-
-        self.banner = QLabel()
-        self.source_button = QPushButton("Edit source")
-        self.source_button.clicked.connect(self._request_source)
-        banner_row = QHBoxLayout()
-        banner_row.addWidget(self.banner, 1)
-        banner_row.addWidget(self.source_button)
-        root.addLayout(banner_row)
-        self.banner.hide()
-        self.source_button.hide()
 
         self.staff = StaffView()
         self.staff.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -140,6 +99,10 @@ class Editor(QWidget):
         self.setFocusProxy(self.staff)
         self.setEnabled(False)
 
+    @property
+    def project(self):
+        return self.session.project if self.session is not None else None
+
     def _build_rhythm(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -151,8 +114,8 @@ class Editor(QWidget):
         self.dot = QCheckBox("Dotted")
         self.rest = QCheckBox("Rest")
         self.insert = QCheckBox("Insert before selection")
-        self.insert.setToolTip("Durations go in front of the selected slot instead of at the end. "
-                               "Every voice makes the same room.")
+        self.insert.setToolTip("Durations go in front of the selected slot instead of at the end of the melody. "
+                               "Every voice of every harmonization makes the same room.")
         for box in (self.dot, self.rest, self.insert):
             box.clicked.connect(self._focus)
             row.addWidget(box)
@@ -167,7 +130,9 @@ class Editor(QWidget):
         _button("Note / rest", self._convert_rest, edits)
         _button("Delete slot", self._delete, edits)
         edits.addStretch()
-        tip = QLabel("With the score focused, 1–6 append durations, Shift dots the entry, R toggles rests, Delete removes the selected slot and Backspace undoes. Click a slot to edit it.")
+        tip = QLabel("With the score focused, 1–6 add durations to the melody, Shift dots the entry, R toggles rests, "
+                     "Delete removes the selected slot and Backspace undoes. The other voices are as long as the "
+                     "melody; give one its own rhythm with Split and Merge.")
         tip.setWordWrap(True)
         layout.addWidget(tip)
         self.tabs.addTab(page, "Rhythm")
@@ -203,8 +168,14 @@ class Editor(QWidget):
         _button("Previous", lambda: self._move(-1), entry)
         _button("Next", lambda: self._move(1), entry)
         _button("Find blank", self._find_blank, entry)
+        _button("Clear pitch", self._clear_pitch, entry,
+                "Take the pitch off the selected note and leave a gap for Harmonize gaps")
+        _button("Lock / unlock", self._toggle_lock, entry,
+                "A locked note is kept by Generate SATB and the alternates")
         entry.addStretch()
-        tip = QLabel("Click a sounding slot, then press A–G to enter its pitch and advance. Use ↑ / ↓ to change octave or ← / → to move. Middle C is C4.")
+        tip = QLabel("Click a sounding slot, then press A–G to enter its pitch and advance. Use ↑ / ↓ to change octave "
+                     "or ← / → to move. Middle C is C4. A harmony note you enter is locked, shown by a small padlock: "
+                     "the harmonizer works around it. L locks or unlocks, Delete clears the pitch.")
         tip.setWordWrap(True)
         layout.addWidget(tip)
         self.tabs.addTab(page, "Pitch")
@@ -220,7 +191,8 @@ class Editor(QWidget):
         self.point.currentIndexChanged.connect(self._point_changed)
         row.addWidget(self.point, 1)
         _button("At selected slot", self._at_selected, row)
-        _button("Suggest chord grid", self._suggest_grid, row)
+        _button("Suggest chord grid", self._suggest_grid, row,
+                "Return to the suggested change points and keep every pinned chord")
         actions = QHBoxLayout()
         layout.addLayout(actions)
         self.chord = QComboBox()
@@ -232,8 +204,8 @@ class Editor(QWidget):
         actions.addStretch()
         form = QHBoxLayout()
         layout.addLayout(form)
-        _button("Stanza start / clear", self._stanza_start, form).setToolTip(
-            "Everything before this position becomes a written introduction.")
+        _button("Stanza start / clear", self._stanza_start, form,
+                "Everything before this position becomes a written introduction.")
         form.addSpacing(14)
         form.addWidget(QLabel("Fermata holds"))
         self.hold = QDoubleSpinBox()
@@ -246,101 +218,94 @@ class Editor(QWidget):
         form.addWidget(self.hold)
         _button("Fermata / clear", self._fermata, form)
         form.addStretch()
-        tip = QLabel("Auto lets the harmonizer choose among I, IV and V; any other triad can be pinned. Phrase starts shape the cadences and the phrase introductions. A stanza start marks what comes before it as a written introduction, and the refrain runs from its start to the end.")
+        tip = QLabel("A chord you set is pinned: it is underlined in the score and the harmonizer keeps it. Any triad "
+                     "of the key can be pinned; Auto chord releases the pin, and the harmonizer then chooses among "
+                     "I, IV and V. Chords belong to the displayed harmonization. Phrases, the stanza start, the "
+                     "refrain and fermatas belong to the melody and apply to every harmonization.")
         tip.setWordWrap(True)
         layout.addWidget(tip)
         self.tabs.addTab(page, "Harmony and form")
 
-    def load_project(self, project: Project):
-        self.project = project
-        self.variant = None
-        self.voice = project.melody
+    # ------------------------------------------------------------- state
+
+    def load(self, session: Session):
+        self.session = session
+        self.voice = session.project.melody
         self.index = 0
         self._position = 0
-        self._past.clear()
-        self._future.clear()
         self.setEnabled(True)
         self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(0)
         self.tabs.blockSignals(False)
         self._configure_chords()
-        self.show_variant(None)
-        self._focus()
-
-    def show_variant(self, variant_or_none: Variant | None):
-        self.variant = variant_or_none
-        preview = self.variant is not None
-        self.tabs.setEnabled(not preview)
-        self.tabs.setVisible(not preview)
-        self.melody_button.setEnabled(not preview)
-        self.source_button.setVisible(preview)
-        self.banner.setVisible(preview)
-        if preview:
-            self.banner.setText(f"Previewing {self.variant.name} • read-only")
-        if self.project is not None:
-            self.index = min(self.index, max(0, len(self._track())-1))
-            self._refresh()
-
-    def _request_source(self):
-        self.show_variant(None)
-        self.source_requested.emit()
+        self.refresh()
         self._focus()
 
     def _track(self):
-        return (self.variant or self.project).tracks[self.voice]
+        return self.session.track(self.voice)
 
     def selected_tick(self) -> int:
-        if self.project is None:
+        if self.session is None:
             return 0
         return sum(e.duration for e in self._track()[:self.index])
 
     def _focus(self):
         self.staff.setFocus(Qt.FocusReason.OtherFocusReason)
 
-    def _capture(self):
-        return _EditState.capture(self.project, self.voice, self.index)
+    def _run(self, edit) -> bool:
+        """Make one change through the session. A refusal is shown and changes nothing."""
+        if self.session is None:
+            return False
+        self.session.selection = (self.voice, self.index)
+        try:
+            edit()
+        except Refused as refusal:
+            self._notice(str(refusal))
+            return False
+        return True
 
-    def _commit(self, before):
-        # Marks the edit left beyond the score or on a vanished note go, and a
-        # pinned chord grid keeps pace with the rhythm entered after it.
-        trim_marks(self.project)
-        extend_chords(self.project, chord_reach(before.tracks, before.melody))
-        self._past.append(before)
-        if len(self._past) > 120:
-            self._past.pop(0)
-        self._future.clear()
-        self._refresh()
+    def _done(self):
+        self.refresh()
         self.changed.emit()
         self._focus()
 
-    def _restore(self, stack, opposite):
-        if self.project is None or self.variant is not None or not stack:
+    def _history(self, step):
+        if self.session is None:
             return
-        opposite.append(self._capture())
-        state = stack.pop()
-        state.restore(self.project)
-        self.voice = state.selection.voice
-        self.index = state.selection.index
-        self._refresh()
-        self.changed.emit()
-        self._focus()
+        self.session.selection = (self.voice, self.index)
+        try:
+            moved = step()
+        except Refused as refusal:
+            self._notice(str(refusal))
+            return
+        if moved:
+            voice, index = self.session.selection
+            self.voice, self.index = (voice if voice in VOICES else self.project.melody), index
+            self._done()
 
     def undo(self):
-        self._restore(self._past, self._future)
+        self._history(lambda: self.session.undo())
 
     def redo(self):
-        self._restore(self._future, self._past)
+        self._history(lambda: self.session.redo())
 
-    def _refresh(self):
-        self.staff.set_score(self.project, self.variant)
+    def refresh(self):
+        """Show what the session holds now: the score, a pending suggestion, and the controls that follow."""
+        if self.session is None:
+            return
+        project, pending = self.project, self.session.proposal is not None
+        self.index = max(0, min(self.index, len(self._track())))
+        self.staff.set_score(project, self.session.proposal)
         self.voice_box.blockSignals(True)
         self.voice_box.setCurrentIndex(VOICES.index(self.voice))
         self.voice_box.blockSignals(False)
         self.octave.setValue(self._octaves[self.voice])
-        self.melody_label.setText(f"Melody: {NAMES[self.project.melody]}")
-        self.melody_button.setEnabled(self.variant is None and self.project.melody != self.voice)
-        self.undo_button.setEnabled(self.variant is None and bool(self._past))
-        self.redo_button.setEnabled(self.variant is None and bool(self._future))
+        self.melody_label.setText(f"Melody: {NAMES[project.melody]}")
+        self.melody_button.setEnabled(not pending and project.melody != self.voice)
+        self.undo_button.setEnabled(self.session.can_undo)
+        self.redo_button.setEnabled(self.session.can_redo)
+        # The row layout stays as it is under a suggestion, so the score does not move.
+        self.tabs.setEnabled(not pending)
         self._refresh_points()
         self._selection()
 
@@ -348,7 +313,12 @@ class Editor(QWidget):
         events = self._track()
         self.staff.set_selection(self.voice, min(self.index, len(events)-1))
         if not events:
-            self.status.setText(f"{NAMES[self.voice]} is empty. Use the Rhythm tab to add durations or copy a rhythm from another voice.")
+            if self.voice == self.project.melody:
+                self.status.setText(f"{NAMES[self.voice]} carries the melody and is empty. "
+                                    "Use the Rhythm tab to add durations.")
+            else:
+                self.status.setText(f"{NAMES[self.voice]} has no notes in this harmonization. Generate SATB writes "
+                                    "them, or copy the melody's rhythm to this voice on the Rhythm tab.")
             return
         tick = self.selected_tick()
         if self.index >= len(events):
@@ -358,6 +328,8 @@ class Editor(QWidget):
         name = "rest" if event.rest else ("unpitched" if event.pitch is None else event.spelling or note_name(event.pitch,self.project.tonic,self.project.mode))
         if event.tie:
             name += " (tied from previous)"
+        if event.locked:
+            name += " • locked"
         self.status.setText(f"{NAMES[self.voice]} • {location(self.project,tick)} • slot {self.index+1}/{len(events)} • {_duration_name(event.duration)} • {name}")
 
     def _set_voice(self, voice, index):
@@ -367,32 +339,33 @@ class Editor(QWidget):
         self.voice_box.setCurrentIndex(VOICES.index(voice))
         self.voice_box.blockSignals(False)
         self.octave.setValue(self._octaves[voice])
-        self.melody_button.setEnabled(self.variant is None and self.project.melody != voice)
+        self.melody_button.setEnabled(self.session.proposal is None and self.project.melody != voice)
         self._selection()
         self._at_selected()
 
     def _from_staff(self, voice, index):
-        if self.project and voice in VOICES and index >= 0:
-            self._set_voice(voice, min(index, len((self.variant or self.project).tracks[voice])))
+        if self.session and voice in VOICES and index >= 0:
+            self._set_voice(voice, min(index, len(self.session.track(voice))))
             self._focus()
 
+    def _index_at(self, voice, tick):
+        """The slot of a voice that sounds at a tick, or its last slot."""
+        events = self.session.track(voice)
+        start = 0
+        for i, event in enumerate(events):
+            if tick < start + event.duration:
+                return i
+            start += event.duration
+        return max(0, len(events)-1)
+
     def _from_combo(self):
-        if self.project:
-            tick = self.selected_tick()
+        if self.session:
             voice = self.voice_box.currentData()
-            events = (self.variant or self.project).tracks[voice]
-            start = 0
-            index = max(0, len(events)-1)
-            for i,event in enumerate(events):
-                if tick < start + event.duration:
-                    index = i
-                    break
-                start += event.duration
-            self._set_voice(voice, index)
+            self._set_voice(voice, self._index_at(voice, self.selected_tick()))
             self._focus()
 
     def _mode_changed(self, mode):
-        if self.project is None:
+        if self.session is None:
             return
         events = self._track()
         if mode == 1 and events:
@@ -401,38 +374,8 @@ class Editor(QWidget):
         self._at_selected()
         self._focus()
 
-    def _use_as_melody(self):
-        if self.variant is None and self.voice != self.project.melody:
-            before = self._capture()
-            self.project.melody = self.voice
-            self._commit(before)
-
-    def _append(self, duration, shifted=False):
-        if self.project is None or self.variant is not None:
-            return
-        before = self._capture()
-        if shifted or self.dot.isChecked():
-            duration = duration * 3 // 2
-        events = self._track()
-        if self.insert.isChecked() and self.index < len(events):
-            insert_slot(self.project, self.voice, self.index, duration, self.rest.isChecked())
-            self.index += 1  # Stay on the slot the new one went in front of.
-        else:
-            events.append(Event(duration, rest=self.rest.isChecked()))
-            self.index = len(events)-1
-        self._commit(before)
-
-    def _delete(self):
-        if self._current() is None:
-            self._notice("Select the slot to delete.")
-            return
-        before = self._capture()
-        delete_slot(self.project, self.voice, self.index)
-        self.index = min(self.index, max(0, len(self._track())-1))
-        self._commit(before)
-
     def _current(self):
-        if self.project is not None and self.variant is None:
+        if self.session is not None:
             events = self._track()
             if 0 <= self.index < len(events):
                 return events[self.index]
@@ -441,6 +384,54 @@ class Editor(QWidget):
     def _notice(self, message):
         self.status.setText(message)
         self._focus()
+
+    # ------------------------------------------------------------- rhythm
+
+    def _move_melody(self):
+        if self.session is None or self.voice == self.project.melody:
+            return
+        written = self.session.harmonized()
+        if written:
+            count = "this harmonization" if len(self.project.settings) == 1 else f"{written} of the harmonizations"
+            answer = QMessageBox.question(
+                self, "Move the melody",
+                f"The notes written around the melody in {count} were made for the "
+                f"{NAMES[self.project.melody].lower()} and will be removed. Pinned chords stay.\n\n"
+                f"Move the melody to the {NAMES[self.voice].lower()}?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        if self._run(lambda: self.session.move_melody(self.voice)):
+            self.index = min(self.index, max(0, len(self._track())-1))
+            self._done()
+
+    def _append(self, duration, shifted=False):
+        if self.session is None:
+            return
+        if self.session.proposal is not None:
+            self._notice(PENDING)
+            return
+        if shifted or self.dot.isChecked():
+            duration = duration * 3 // 2
+        rest = self.rest.isChecked()
+        melody = self.project.melody
+        if self.insert.isChecked() and self.index < len(self._track()):
+            if self._run(lambda: self.session.insert(self.voice, self.index, duration, rest)):
+                self.index += 1  # Stay on the slot the new one went in front of.
+                self._done()
+        elif self.voice != melody:
+            self._notice(f"Durations are added to the melody ({NAMES[melody]}). Select that voice, or tick "
+                         "Insert before selection to make room in every voice at the selected slot.")
+        elif self._run(lambda: self.session.append(duration, rest)):
+            self.index = len(self._track())-1
+            self._done()
+
+    def _delete(self):
+        if self._current() is None:
+            self._notice("Select the slot to delete.")
+            return
+        if self._run(lambda: self.session.delete(self.voice, self.index)):
+            self.index = min(self.index, max(0, len(self._track())-1))
+            self._done()
 
     def _split_dialog(self):
         event = self._current()
@@ -467,26 +458,15 @@ class Editor(QWidget):
             self._split_at(choices.currentData())
 
     def _split_at(self, first):
-        event = self._current()
-        if event is None or not 0 < first < event.duration:
-            return
-        before = self._capture()
-        second = deepcopy(event)
-        second.duration -= first
-        second.tie = False
-        event.duration = first
-        self._track().insert(self.index+1, second)
-        self._commit(before)
+        if self._current() is not None and self._run(lambda: self.session.split(self.voice, self.index, first)):
+            self._done()
 
     def _merge(self):
-        event = self._current()
-        if event is None or self.index+1 >= len(self._track()):
+        if self._current() is None or self.index+1 >= len(self._track()):
             self._notice("Select the first of two adjacent slots to merge.")
             return
-        events = self._track()
-        following = events[self.index+1]
-        keep = event
-        if event.rest != following.rest or (event.pitch is not None and following.pitch is not None and event.pitch != following.pitch):
+        keep = None
+        if self.session.merge_conflict(self.voice, self.index):
             dialog = QMessageBox(self)
             dialog.setWindowTitle("Merge slots")
             dialog.setText("The slots contain different material. Which should the merged slot retain?")
@@ -495,27 +475,13 @@ class Editor(QWidget):
             dialog.addButton(QMessageBox.StandardButton.Cancel)
             dialog.exec()
             if dialog.clickedButton() == second:
-                keep = following
-            elif dialog.clickedButton() != first:
+                keep = "second"
+            elif dialog.clickedButton() == first:
+                keep = "first"
+            else:
                 return
-        elif event.pitch is None and following.pitch is not None:
-            keep = following
-        before = self._capture()
-        merged = deepcopy(keep)
-        merged.duration = event.duration + following.duration
-        merged.tie = event.tie and not merged.rest and (event.pitch is None or merged.pitch == event.pitch)
-        events[self.index:self.index+2] = [merged]
-        self._sync_ties(events)
-        self._commit(before)
-
-    @staticmethod
-    def _sync_ties(events):
-        for i,e in enumerate(events):
-            if e.tie:
-                if i == 0 or events[i-1].rest or e.rest:
-                    e.tie = False
-                else:
-                    e.pitch, e.spelling = events[i-1].pitch, events[i-1].spelling
+        if self._run(lambda: self.session.merge(self.voice, self.index, keep)):
+            self._done()
 
     def _tie(self):
         event = self._current()
@@ -526,25 +492,15 @@ class Editor(QWidget):
         if not event.tie and event.pitch is not None and event.pitch != prev.pitch:
             if QMessageBox.question(self, "Tie pitches", "Replace this pitch with the preceding pitch and tie the two slots?") != QMessageBox.StandardButton.Yes:
                 return
-        before = self._capture()
-        event.tie = not event.tie
-        self._sync_ties(self._track())
-        self._commit(before)
+        if self._run(lambda: self.session.tie(self.voice, self.index)):
+            self._done()
 
     def _convert_rest(self):
-        event = self._current()
-        if event is None:
-            return
-        before = self._capture()
-        event.rest = not event.rest
-        event.tie = False
-        event.pitch = None
-        event.spelling = ""
-        self._sync_ties(self._track())
-        self._commit(before)
+        if self._current() is not None and self._run(lambda: self.session.toggle_rest(self.voice, self.index)):
+            self._done()
 
     def _copy_dialog(self):
-        if not self._track() or self.variant is not None:
+        if self.session is None or not self._track():
             self._notice("Add a rhythm to the active voice before copying it.")
             return
         dialog = QDialog(self)
@@ -555,9 +511,10 @@ class Editor(QWidget):
         for voice in VOICES:
             if voice != self.voice:
                 boxes[voice] = QCheckBox(NAMES[voice])
-                boxes[voice].setChecked(not self.project.tracks[voice])
+                boxes[voice].setChecked(not self.session.track(voice))
                 layout.addWidget(boxes[voice])
-        hint = QLabel("Replaces the selected rhythms. Existing pitches at matching attacks are retained.")
+        hint = QLabel("Replaces the selected rhythms in the displayed harmonization. "
+                      "Existing pitches at matching attacks are retained.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -568,29 +525,10 @@ class Editor(QWidget):
             self._copy_to([v for v,box in boxes.items() if box.isChecked()])
 
     def _copy_to(self, voices):
-        if not voices or self.variant is not None:
-            return
-        before = self._capture()
-        for v in voices:
-            if v == self.voice:
-                continue
-            old = self.project.tracks[v]
-            old_attacks = {}
-            t = 0
-            for event in old:
-                if not event.rest and not event.tie:
-                    old_attacks[t] = (event.pitch,event.spelling)
-                t += event.duration
-            new = []
-            t = 0
-            for event in self._track():
-                pitch, spelling = old_attacks.get(t, (None,"")) if not event.rest and not event.tie else (None,"")
-                new.append(Event(event.duration, pitch, event.rest, event.tie, spelling))
-                t += event.duration
-            self._sync_ties(new)
-            self.project.tracks[v] = new
-        # Copying over a longer target can shorten the project; _commit trims the marks.
-        self._commit(before)
+        if voices and self._run(lambda: self.session.copy_rhythm(self.voice, voices)):
+            self._done()
+
+    # ------------------------------------------------------------- pitch
 
     def _move(self, direction):
         events = self._track()
@@ -629,10 +567,10 @@ class Editor(QWidget):
         self._write_pitch(f"{letter}{accidental or ''}{self.octave.value()}")
 
     def _write_pitch(self, name):
-        if self.variant is not None or self.project is None:
+        if self.session is None:
             return False
         events = self._track()
-        if not events or self.index >= len(events):
+        if events and self.index >= len(events):
             self._notice("Choose a sounding rhythm slot before entering another pitch.")
             return False
         try:
@@ -640,17 +578,27 @@ class Editor(QWidget):
         except ValueError as error:
             self._notice(str(error))
             return False
-        event = events[self.index]
-        if event.rest or event.tie:
-            self._notice("Select a new attack. Rests remain silent and ties take the preceding pitch.")
-            return False
         spelling = name[0].upper() + name[1:].replace("♯","#").replace("♭","b").replace("♮","")
-        before = self._capture()
-        event.pitch, event.spelling = pitch, spelling
-        self._sync_ties(events)
+        if not self._run(lambda: self.session.set_pitch(self.voice, self.index, pitch, spelling)):
+            return False
+        events = self._track()
         self.index = next((i for i in range(self.index+1,len(events)) if not events[i].rest and not events[i].tie), len(events))
-        self._commit(before)
+        self._done()
         return True
+
+    def _clear_pitch(self):
+        if self._current() is None:
+            self._notice("Select the note whose pitch should be cleared.")
+        elif self._run(lambda: self.session.clear_pitch(self.voice, self.index)):
+            self._done()
+
+    def _toggle_lock(self):
+        if self._current() is None:
+            self._notice("Select the harmony note to lock or unlock.")
+        elif self._run(lambda: self.session.toggle_lock(self.voice, self.index)):
+            self._done()
+
+    # ------------------------------------------------------------- chords and form
 
     def _configure_chords(self):
         self.chord.clear()
@@ -659,47 +607,50 @@ class Editor(QWidget):
             self.chord.addItem(name, name)
 
     def _refresh_points(self):
-        marks = {0, *self.project.phrases, *self.project.chords, *default_chords(self.project),
-                 *self.project.fermatas, self.project.intro_end}
-        if self.project.refrain is not None:
-            marks.add(self.project.refrain)
-        for events in self.project.tracks.values():
+        project, setting = self.project, self.project.setting
+        tracks = project.tracks()
+        marks = {0, *project.phrases, *setting.chords, *default_chords(project, tracks),
+                 *project.fermatas, project.intro_end}
+        if project.refrain is not None:
+            marks.add(project.refrain)
+        for events in tracks.values():
             t = 0
             for event in events:
                 marks.add(t)
                 t += event.duration
         # Also offer notated beats through a long sustain, independent of the
         # automatic grid (which accounts for bass attacks).
-        unit = 4 * PPQ // self.project.denominator
-        first = self.project.pickup % unit
-        marks.update(range(first, self.project.length, unit))
+        unit = 4 * PPQ // project.denominator
+        first = project.pickup % unit
+        marks.update(range(first, project.length, unit))
         self.point.blockSignals(True)
         self.point.clear()
         for tick in sorted(marks):
-            if tick >= max(1,self.project.length):
+            if tick >= max(1,project.length):
                 continue
             tags = []
-            if tick in self.project.chords:
-                tags.append(self.project.chords[tick] or "auto")
-            if tick in self.project.phrases:
+            if tick in setting.chords:
+                tags.append((setting.chords[tick] or "auto") + (" pinned" if tick in setting.pinned else ""))
+            if tick in project.phrases:
                 tags.append("phrase")
-            if tick == self.project.refrain:
+            if tick == project.refrain:
                 tags.append("refrain")
-            if tick and tick == self.project.intro_end:
+            if tick and tick == project.intro_end:
                 tags.append("stanza start")
-            if tick in self.project.fermatas:
-                tags.append(f"fermata ×{self.project.fermatas[tick]:g}")
-            label = location(self.project,tick)
+            if tick in project.fermatas:
+                tags.append(f"fermata ×{project.fermatas[tick]:g}")
+            label = location(project,tick)
             self.point.addItem(label + ("  ·  "+", ".join(tags) if tags else ""),tick)
         self.point.setCurrentIndex(max(0,self.point.findData(self._position)))
         self.point.blockSignals(False)
         self._point_changed()
 
     def _point_changed(self):
-        if self.project is None or self.point.currentIndex() < 0:
+        if self.session is None or self.point.currentIndex() < 0:
             return
         self._position = self.point.currentData()
-        label = self.project.chords.get(self._position,"")
+        setting = self.project.setting
+        label = setting.chords.get(self._position,"") if self._position in setting.pinned else ""
         self.chord.setCurrentIndex(max(0,self.chord.findData(label)))
         if self._position in self.project.fermatas:
             self.hold.setValue(self.project.fermatas[self._position])
@@ -709,122 +660,54 @@ class Editor(QWidget):
         if index >= 0:
             self.point.setCurrentIndex(index)
 
-    def _can_mark(self):
-        if self.variant is None and self.project.length and 0 <= self._position < self.project.length:
-            return True
-        self._notice("Enter a rhythm before adding markers.")
-        return False
-
     def _suggest_grid(self):
-        if not self._can_mark():
-            return
-        before = self._capture()
-        # Preserve the user's pins at custom/off-beat positions.
-        new = default_chords(self.project)
-        new.update({t:ch for t,ch in self.project.chords.items() if ch})
-        if new != self.project.chords:
-            self.project.chords = new
-            self._commit(before)
+        if self._run(lambda: self.session.suggest_grid()):
+            self._done()
+
+    def _chord_edit(self, edit):
+        """Set or remove a chord point. If notes have to follow, hand the search to the window."""
+        found = []
+        if self._run(lambda: found.append(edit())):
+            if found[0] is None:
+                self._done()
+            else:
+                self.task_requested.emit(found[0])
 
     def _set_chord(self):
-        if not self._can_mark():
-            return
         label = self.chord.currentData()
-        if self.project.chords.get(self._position) == label:
-            return
-        before = self._capture()
-        if not self.project.chords:
-            self.project.chords.update(default_chords(self.project))
-        self.project.chords[self._position] = label
-        self._commit(before)
+        self._chord_edit(lambda: self.session.set_chord(self._position, label))
 
     def _remove_chord(self):
-        if not self._can_mark():
-            return
-        if self._position == 0:
-            self._notice("The first chord starts at the beginning. Choose Auto chord to release its pin.")
-            return
-        before = self._capture()
-        grid = self.project.chords.copy() if self.project.chords else default_chords(self.project)
-        if self._position not in grid:
-            self._notice("There is no chord change at this position.")
-            return
-        del grid[self._position]
-        self.project.chords = grid
-        self._commit(before)
+        self._chord_edit(lambda: self.session.remove_chord(self._position))
 
     def _phrase(self):
-        if not self._can_mark():
-            return
-        t = self._position
-        if t == 0:
-            self._notice("The first phrase always begins at the start of the score.")
-            return
-        before = self._capture()
-        points = set(self.project.phrases)
-        if t in points:
-            points.remove(t)
-        else:
-            points.add(t)
-        self.project.phrases = sorted(points)
-        self._commit(before)
+        if self._run(lambda: self.session.toggle_phrase(self._position)):
+            self._done()
 
     def _refrain(self):
-        if not self._can_mark():
-            return
-        if self.project.refrain != self._position and self._position <= self.project.intro_end:
-            self._notice("The refrain has to start after the stanza does.")
-            return
-        before = self._capture()
-        self.project.refrain = None if self.project.refrain == self._position else self._position
-        self._commit(before)
+        if self._run(lambda: self.session.toggle_refrain(self._position)):
+            self._done()
 
     def _stanza_start(self):
-        if not self._can_mark():
-            return
-        tick = self._position
-        if tick == 0:
-            self._notice("Select the first note of the stanza. Everything before it becomes the introduction.")
-            return
-        if self.project.intro_end != tick and self.project.refrain is not None and self.project.refrain <= tick:
-            self._notice("The stanza has to start before the refrain does.")
-            return
-        before = self._capture()
-        self.project.intro_end = 0 if self.project.intro_end == tick else tick
-        self._commit(before)
+        if self._run(lambda: self.session.toggle_stanza_start(self._position)):
+            self._done()
 
     def _fermata(self):
-        if not self._can_mark():
-            return
-        tick = self._position
-        if tick not in event_starts(self.project.tracks[self.project.melody]):
-            self._notice("A fermata sits on a melody note or rest. Select the position where one starts.")
-            return
-        factor = round(self.hold.value(), 1)
-        before = self._capture()
-        if self.project.fermatas.get(tick) == factor:
-            del self.project.fermatas[tick]
-        else:
-            self.project.fermatas[tick] = factor
-        self._commit(before)
+        if self._run(lambda: self.session.toggle_fermata(self._position, self.hold.value())):
+            self._done()
 
     def select_tick(self, voice, tick):
         """Select the slot sounding at a tick. An unknown voice keeps the active one."""
-        if self.project is None:
+        if self.session is None:
             return
         voice = voice if voice in VOICES else self.voice
-        events = (self.variant or self.project).tracks[voice]
-        start, index = 0, max(0, len(events)-1)
-        for i, event in enumerate(events):
-            if tick < start + event.duration:
-                index = i
-                break
-            start += event.duration
-        self._set_voice(voice, index)
+        self._set_voice(voice, self._index_at(voice, tick))
         self._focus()
 
+    # ------------------------------------------------------------- keys
+
     def eventFilter(self, obj, event):
-        if event.type() != QEvent.Type.KeyPress or self.project is None or self.variant is not None:
+        if event.type() != QEvent.Type.KeyPress or self.session is None:
             return super().eventFilter(obj,event)
         key = event.key()
         mods = event.modifiers()
@@ -872,6 +755,12 @@ class Editor(QWidget):
                 return True
             if key in (k.Key_Up,k.Key_Down):
                 self.octave.setValue(self.octave.value() + (1 if key == k.Key_Up else -1))
+                return True
+            if key == k.Key_L:
+                self._toggle_lock()
+                return True
+            if key == k.Key_Delete:
+                self._clear_pitch()
                 return True
         if mode in (0,1) and key in (k.Key_Left,k.Key_Right):
             self._move(1 if key == k.Key_Right else -1)
