@@ -98,6 +98,7 @@ class Auditioner(QObject):
         self.synth = None
         self.pending = b""
         self._bytes_per_frame = 0
+        self._quiet = False
 
     def play(self, project, choice=None, start=0, end=None):
         """Play a harmonization, its name or four ready-made tracks; None plays the melody alone."""
@@ -109,8 +110,10 @@ class Auditioner(QObject):
             return
         self.play_performance(performance)
 
-    def play_performance(self, performance):
+    def play_performance(self, performance, quiet=False):
+        """Start playing. With quiet set, a failure stops silently; used for single notes heard while editing."""
         self.stop()
+        self._quiet = quiet
         try:
             from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
 
@@ -173,7 +176,8 @@ class Auditioner(QObject):
 
     def _fail(self, message):
         self.stop()
-        self.error.emit(message or "Unable to start audio playback.")
+        if not self._quiet:
+            self.error.emit(message or "Unable to start audio playback.")
 
     def stop(self):
         self.timer.stop()

@@ -204,6 +204,13 @@ def compile_excerpt(project: Project, choice: Setting | str | dict | None = None
     return _make_performance(project, notes, end - start, [(0, "Excerpt")], channels, held)
 
 
+def compile_note(project: Project, voice: str, pitch: int, channels=None) -> Performance:
+    """One short note in a voice, for hearing a pitch while it is being chosen."""
+    channels = _routing(channels)
+    return _make_performance(project, [Note(0, PPQ // 2, pitch, channels[voice])], PPQ // 2,
+                             [(0, "Note")], channels)
+
+
 def stanza_rows(project: Project, stanzas) -> list[dict]:
     """Each stanza as {'setting', 'refrains', 'refrain_setting'}.
 

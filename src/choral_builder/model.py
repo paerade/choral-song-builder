@@ -31,6 +31,9 @@ PITCH_PATTERN = re.compile(r"^([A-Ga-g])([#b]*)(-?\d+)?$")
 FERMATA_DEFAULT = 1.5
 FERMATA_RANGE = (1.1, 4.0)
 FIRST_SETTING = "Setting 1"
+# The clef a staff is drawn in. It changes the picture only, never a pitch.
+# treble8 is the treble clef that sounds an octave lower, as tenors often read it.
+CLEFS = ("treble", "treble8", "bass")
 
 
 def _split_name(value: str) -> tuple[str, int, int | None]:
@@ -169,6 +172,12 @@ class Project:
     settings: dict[str, Setting] = field(default_factory=_first_settings)
     active: str = FIRST_SETTING
     arrangement: dict = field(default_factory=dict)
+    # Clefs the user chose, by voice. A voice not listed has its usual clef.
+    clefs: dict[str, str] = field(default_factory=dict)
+
+    def clef(self, voice: str) -> str:
+        """The clef a voice is shown in: treble for soprano and alto, bass for tenor and bass, unless chosen."""
+        return self.clefs.get(voice, "bass" if voice in ("T", "B") else "treble")
 
     @property
     def bar_ticks(self) -> int:
@@ -199,6 +208,16 @@ class Project:
 
     def melody_only(self) -> dict[str, list[Event]]:
         return {voice: self.tune if voice == self.melody else [] for voice in VOICES}
+
+
+def step_in_key(pitch: int, tonic: str, mode: str, direction: int) -> int:
+    """The next pitch of the key's scale above (direction 1) or below (-1) a pitch."""
+    root = parse_pitch(tonic + "4") % 12
+    scale = {(root + step) % 12 for step in SCALES[mode]}
+    pitch += direction
+    while pitch % 12 not in scale:
+        pitch += direction
+    return pitch
 
 
 def location(project: Project, tick: int) -> str:
@@ -566,6 +585,9 @@ def validate_project(project: Project) -> None:
         raise ValueError("The displayed harmonization does not exist.")
     if not isinstance(project.arrangement, dict):
         raise ValueError("Invalid arrangement settings.")
+    if not isinstance(project.clefs, dict) or any(
+            voice not in VOICES or clef not in CLEFS for voice, clef in project.clefs.items()):
+        raise ValueError("Invalid clef choice.")
 
 
 # ----------------------------------------------------------------- files
@@ -605,6 +627,7 @@ def project_to_data(project: Project) -> dict:
         } for setting in project.settings.values()],
         "active": project.active,
         "arrangement": project.arrangement,
+        **({"clefs": project.clefs} if project.clefs else {}),
     }
 
 

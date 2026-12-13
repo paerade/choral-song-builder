@@ -18,6 +18,7 @@ from .audit import describe, range_findings
 from .checks import ChecksDialog
 from .editor import Editor
 from .model import SCHEMA_VERSION, Project, file_version, load_project, read_project, save_project, unused_name
+from .performance import compile_note
 from .playback import ArrangementDialog, Auditioner
 from .session import Refused, Session, solve
 from .setup_dialog import NewProject, suggested_file
@@ -130,6 +131,7 @@ class MainWindow(QMainWindow):
         self.player.error.connect(self.audio_error)
         self.editor.changed.connect(self.edited)
         self.editor.task_requested.connect(self.run)
+        self.editor.heard.connect(self.hear)
         self.populate(self.session.project, None)
         if project_path:
             if not self.open_at(Path(project_path)):
@@ -540,6 +542,13 @@ class MainWindow(QMainWindow):
     def audio_error(self, message):
         self.statusBar().showMessage(message)
         QMessageBox.information(self, "Audio preview", message)
+
+    def hear(self, voice, pitch):
+        """Sound one note briefly, as a pitch is chosen in the score."""
+        try:
+            self.player.play_performance(compile_note(self.project, voice, pitch), quiet=True)
+        except ValueError:
+            pass  # A note that cannot be played is no reason to interrupt the edit.
 
     def play_all(self):
         """Play what is on screen: the displayed harmonization, with a pending suggestion applied."""

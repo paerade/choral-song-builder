@@ -7,7 +7,7 @@ from unittest.mock import patch
 if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
 
@@ -237,6 +237,102 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(len(asked), 2)
         self.button("Suggest chord grid").click()
         self.assertEqual(self.project.setting.pinned, [PPQ, 4 * PPQ])
+
+    def right_click(self, kind, voice, value, pick):
+        """Open one of the right-click menus and choose the entry `pick` selects from its entries."""
+        seen = []
+
+        def popup(menu, where):
+            entries = [a for a in menu.actions() if not a.isSeparator()]
+            seen.extend(entries)
+            return pick(entries) if pick else None
+        self.editor._popup = popup
+        self.editor._menu(kind, voice, value, QPoint(10, 10))
+        return seen
+
+    def test_right_click_menus_for_clef_chord_and_note(self):
+        self.open(score([72, 72, 71, 72, 74, 76, 74, 72]))
+        editor, session, project = self.editor, self.session, self.project
+        canvas = editor.staff.canvas
+        heard, asked = [], []
+        editor.heard.connect(lambda voice, pitch: heard.append((voice, pitch)))
+        editor.task_requested.connect(asked.append)
+
+        entries = self.right_click("clef", "T", 0, lambda actions: next(a for a in actions if a.data() == "treble8"))
+        self.assertEqual([(a.data(), a.isChecked()) for a in entries],
+                         [("treble", False), ("treble8", False), ("bass", True)])
+        self.assertEqual(project.clefs, {"T": "treble8"})
+        self.assertFalse(editor.staff.grab().isNull())
+
+        entries = self.right_click("chord", "", PPQ, lambda actions: next(a for a in actions if a.data() == "vi"))
+        rated = [a for a in entries if a.data() in ("I", "ii", "iii", "IV", "V", "vi", "vii°")]
+        self.assertEqual(len(rated), 7)
+        self.assertTrue(all(a.isEnabled() for a in rated))            # Every chord can be chosen.
+        self.assertEqual([a.text()[0] for a in rated], ["✓", "✕", "✕", "✓", "✕", "✓", "✕"])
+        self.assertIn("Recommended.", rated[0].toolTip())
+        self.assertIn("Not recommended. Soprano C5 is not in V", rated[4].toolTip())
+        self.assertEqual((project.setting.chords[PPQ], project.setting.pinned, asked), ("vi", [PPQ], []))
+        entries = self.right_click("chord", "", 0, None)
+        self.assertFalse(next(a for a in entries if a.text() == "Remove this chord change").isEnabled())
+        self.assertEqual(self.right_click("note", "A", 0, None), [])  # The alto has no notes yet.
+
+        suggest(session, "generate")
+        session.accept()
+        editor.refresh()
+        self.assertEqual(self.right_click("note", "S", 1, None), [])  # The melody has no such menu.
+        entries = self.right_click("note", "A", 2, lambda actions: actions[0])
+        self.assertEqual([a.text() for a in entries], ["Preview notes in chord", "Lock", "Clear pitch"])
+        voice, index, tick, offered = canvas.choices
+        self.assertEqual((voice, index, tick), ("A", 2, 2 * PPQ))
+        self.assertEqual({pitch % 12 for pitch, _, _ in offered}, {7, 11, 2})     # The notes of V in the alto's range.
+        self.assertIn("green is recommended", editor.status.text())
+        self.assertFalse(editor.staff.grab().isNull())
+        QTest.keyClick(editor.staff, Qt.Key.Key_Escape)
+        self.assertIsNone(canvas.choices)
+        before = project.setting.voices["A"][2].pitch
+        self.right_click("note", "A", 2, lambda actions: actions[0])
+        target = next(pitch for pitch, _, _ in canvas.choices[3] if pitch != before)
+        editor.staff.picked.emit("A", 2, target)
+        note = project.setting.voices["A"][2]
+        self.assertEqual((note.pitch, note.locked, canvas.choices, heard), (target, True, None, [("A", target)]))
+        self.right_click("note", "A", 2, lambda actions: next(a for a in actions if a.text() == "Unlock"))
+        self.assertFalse(project.setting.voices["A"][2].locked)
+        self.right_click("chord", "", 4 * PPQ, lambda actions: next(a for a in actions if a.data() == "ii"))
+        self.assertEqual((len(asked), asked[0].kind), (1, "chord"))  # Notes have to follow: the window is asked.
+        suggest(session, "voicing")
+        editor.refresh()
+        self.assertEqual(self.right_click("clef", "S", 0, None), [])  # No menus while a suggestion waits.
+        self.assertIn("Accept or reject", editor.status.text())
+
+    def test_dragging_and_stepping_a_note(self):
+        self.open(score([72, 72, 71, 72]))
+        editor, session, project = self.editor, self.session, self.project
+        suggest(session, "generate")
+        session.accept()
+        editor.refresh()
+        heard = []
+        editor.heard.connect(lambda voice, pitch: heard.append((voice, pitch)))
+        self.assertFalse(editor.staff.canvas.drag_enabled)
+        editor.drag_box.click()
+        self.assertTrue(editor.staff.canvas.drag_enabled)
+        editor.staff.drag_heard.emit("A", 65)
+        editor.staff.dragged.emit("A", 1, 65)
+        note = project.setting.voices["A"][1]
+        self.assertEqual((note.pitch, note.locked, heard, (editor.voice, editor.index)), (65, True, [("A", 65)], ("A", 1)))
+        editor.tabs.setCurrentIndex(1)
+        QTest.keyClick(editor.staff, Qt.Key.Key_Up, Qt.KeyboardModifier.ShiftModifier)     # A step of the key.
+        self.assertEqual(project.setting.voices["A"][1].pitch, 67)
+        QTest.keyClick(editor.staff, Qt.Key.Key_Down, Qt.KeyboardModifier.ControlModifier)  # A semitone.
+        self.assertEqual((project.setting.voices["A"][1].pitch, heard[-1]), (66, ("A", 66)))
+        QTest.keyClick(editor.staff, Qt.Key.Key_Up)                                         # Plain arrows: the entry octave.
+        self.assertEqual((project.setting.voices["A"][1].pitch, editor.octave.value()), (66, 5))
+        editor.undo_button.click()
+        self.assertEqual(project.setting.voices["A"][1].pitch, 67)
+        suggest(session, "voicing")
+        editor.refresh()
+        editor.staff.dragged.emit("A", 1, 60)
+        self.assertEqual(project.setting.voices["A"][1].pitch, 67)
+        self.assertIn("Accept or reject", editor.status.text())
 
     def test_moving_the_melody_asks_before_clearing_a_harmonization(self):
         self.open(score([72, 72, 71, 72]))

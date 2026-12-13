@@ -10,9 +10,10 @@ import re
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QPen, QRawFont, QTransform
-from PySide6.QtWidgets import QFrame, QScrollArea, QWidget
+from PySide6.QtWidgets import QFrame, QScrollArea, QToolTip, QWidget
 
 from .model import PPQ, VOICES, degree, note_name, sections
+from .ratings import FAIR, GOOD, POOR, SYMBOLS
 from .theory import UNKNOWN, display
 
 
@@ -22,7 +23,11 @@ MUTED = QColor("#5c6d66")
 TEAL = QColor("#176856")
 ALERT = QColor("#c0504d")
 PREVIEW = QColor("#1f5fd0")   # Notes and chords of a suggestion that is not part of the score yet.
+RATING_INK = {GOOD: QColor("#23804a"), FAIR: QColor("#b97f00"), POOR: QColor("#c0392b")}
 PAPER = QColor("#fffefa")
+# The staff step of each clef's bottom line: E4 in treble, E3 in the octave treble, G2 in bass.
+BOTTOM_LINE = {"treble": 4 * 7 + 2, "treble8": 3 * 7 + 2, "bass": 2 * 7 + 4}
+CHOICE_OFFSET = 19            # How far right of a note its possible replacements are drawn.
 ROW = 107
 FIRST_TOP = 105
 MIN_TOP = 100
@@ -115,12 +120,17 @@ class _Paper(QWidget):
         self.clefs = {}
         self.selection = ("S", -1)
         self.content_width = 760
+        self.drag_enabled = False
+        self.drag = None          # While a note is dragged: voice, index, its glyph, start pitch and y, pitch now.
+        self.choices = None       # While replacements are offered: (voice, index, tick, [(pitch, rating, reason)]).
+        self.setMouseTracking(True)
         self.first_top = FIRST_TOP
         self.row_gap = ROW
         self.setMinimumHeight(MIN_TOP + 3 * 75 + 60)
 
     def rebuild(self, project, proposal=None):
         self.project = project
+        self.drag = self.choices = None
         self.glyphs = {v: [] for v in VOICES}
         self.ghosts = {v: [] for v in VOICES}
         self.starts = {v: [] for v in VOICES}
@@ -204,9 +214,9 @@ class _Paper(QWidget):
             pitch = event.pitch if not event.rest else None
             if pitch is not None:
                 letter, alter, octave = _spelled(pitch, event.spelling, project.tonic, project.mode)
-                step = (octave + int(voice == "T")) * 7 + LETTERS.index(letter)
+                step = octave * 7 + LETTERS.index(letter)
             else:
-                step = (2 * 7 + 4 if voice == "B" else 4 * 7 + 2) + 4
+                step = BOTTOM_LINE[project.clef(voice)] + 4
             while at < end:
                 measure = bisect_right(self.bars, at) - 1
                 if measure != previous_bar:
@@ -244,8 +254,26 @@ class _Paper(QWidget):
         self.row_gap = min(ROW, max(75, (self.height() - self.first_top - 60) // 3))
 
     def _step_y(self, voice, step, top):
-        bottom = 2 * 7 + 4 if voice == "B" else 4 * 7 + 2
+        bottom = BOTTOM_LINE[self.project.clef(voice)]
         return top + SPACE * 4 - (step - bottom) * SPACE / 2
+
+    def _top(self, voice):
+        return self.first_top + VOICES.index(voice) * self.row_gap
+
+    def _pitch_at(self, voice, y):
+        """The pitch of the key that the staff position at a height stands for."""
+        step = BOTTOM_LINE[self.project.clef(voice)] + round((self._top(voice) + SPACE * 4 - y) / (SPACE / 2))
+        letter = step % 7
+        pitch = (step // 7 + 1) * 12 + NATURAL[letter] + self.signature.get(LETTERS[letter], 0)
+        return max(0, min(127, pitch))
+
+    def _shown(self, voice, like, pitch):
+        """A symbol like another one, at another pitch, with the accidental the key asks for."""
+        letter, alter, octave = _spelled(pitch, "", self.project.tonic, self.project.mode)
+        sign = "" if alter == self.signature.get(letter, 0) else \
+            {0: "♮", 1: "♯", -1: "♭", 2: "♯♯", -2: "♭♭"}.get(alter, "")
+        return _Glyph(like.tick, like.end, like.index, like.base, like.dotted, False, pitch,
+                      octave * 7 + LETTERS.index(letter), sign, False, "")
 
     def _clef(self, p, bass, x, top, tenor=False):
         key = "bass" if bass else "treble"
@@ -331,8 +359,9 @@ class _Paper(QWidget):
             p.setFont(_font(13, self.selection[0] == voice))
             p.setPen(TEAL if self.selection[0] == voice else INK)
             p.drawText(QPointF(left + 11, top + 24), LABELS.get(voice, voice))
-            bass = voice == "B"
-            self._clef(p, bass, left + 71, top, voice == "T")
+            clef = self.project.clef(voice)
+            bass = clef == "bass"
+            self._clef(p, bass, left + 71, top, clef == "treble8")
             # Positions measured downward in half-spaces from the top line.
             rows = [0, 3, -1, 2, 5, 1, 4] if self.key_count > 0 else [4, 1, 5, 2, 6, 3, 7]
             for i, row in enumerate(rows[:abs(self.key_count)]):
@@ -573,6 +602,23 @@ class _Paper(QWidget):
                     if previous is not None and g.tied:
                         self._tie(p, voice, top, previous, g)
                 previous = g
+        if self.drag is not None and self.drag["pitch"] is not None:
+            voice, like = self.drag["voice"], self.drag["glyph"]
+            self._draw_glyph(p, voice, self._top(voice), self._shown(voice, like, self.drag["pitch"]),
+                             self.coords[like.tick] + 11, PREVIEW)
+        if self.choices is not None:
+            voice, _, tick, offered = self.choices
+            like = next((g for g in self.glyphs[voice] if g.tick == tick), None)
+            if like is not None:
+                x, top = self.coords[tick] + CHOICE_OFFSET, self._top(voice)
+                p.setFont(_font(10, True))
+                for pitch, rating, _ in offered:
+                    shown = self._shown(voice, like, pitch)
+                    shown.base, shown.dotted = 4 * PPQ, False   # Plain heads, without stems.
+                    p.setPen(RATING_INK[rating])
+                    y = self._draw_glyph(p, voice, top, shown, x, RATING_INK[rating])
+                    p.setPen(RATING_INK[rating])
+                    p.drawText(QPointF(x + 9, y + 4), SYMBOLS[rating])
         self._draw_header(p, left)
 
     def _tie(self, p, voice, top, previous, current, ink=INK):
@@ -592,27 +638,116 @@ class _Paper(QWidget):
         path.quadTo(middle, y + height + side * 2.2, x1, y)
         p.fillPath(path, ink)
 
+    def _place(self, x, y):
+        """What lies at a point: (voice or None, tick, index of the voice's slot there, in the clef column)."""
+        row = round((y - self.first_top - 2 * SPACE) / self.row_gap)
+        voice = VOICES[row] if 0 <= row < len(VOICES) else None
+        idx = bisect_right(self.xs, x + 7) - 1
+        tick = self.ticks[max(0, min(idx, len(self.ticks) - 1))]
+        index = max(0, bisect_right(self.starts[voice], tick) - 1) if voice else 0
+        return voice, tick, index, x < self.view.horizontalScrollBar().value() + self.gutter
+
+    def _choice_at(self, x, y):
+        """The offered replacement under a point, if any."""
+        if self.choices is None:
+            return None
+        voice, _, tick, offered = self.choices
+        if tick not in self.coords or not -8 <= x - self.coords[tick] - CHOICE_OFFSET <= 22:
+            return None
+        top = self._top(voice)
+        for pitch, rating, reason in offered:
+            letter, _, octave = _spelled(pitch, "", self.project.tonic, self.project.mode)
+            if abs(self._step_y(voice, octave * 7 + LETTERS.index(letter), top) - y) <= SPACE / 2 - 0.5:
+                return pitch, rating, reason
+        return None
+
     def mousePressEvent(self, event):
         if self.project is None or event.button() != Qt.MouseButton.LeftButton:
             return super().mousePressEvent(event)
         pos = event.position()
-        row = round((pos.y() - self.first_top - 2 * SPACE) / self.row_gap)
-        if not 0 <= row < len(VOICES):
+        if self.choices is not None:
+            # With replacements on offer, a click picks one of them or puts them away.
+            voice, index = self.choices[:2]
+            choice = self._choice_at(pos.x(), pos.y())
+            self.choices = None
+            self.update()
+            if choice is not None:
+                self.view.picked.emit(voice, index, choice[0])
+            else:
+                self.view.dismissed.emit()
             return
-        voice = VOICES[row]
-        idx = bisect_right(self.xs, pos.x() + 7) - 1
-        tick = self.ticks[max(0, min(idx, len(self.ticks) - 1))]
-        event_index = max(0, bisect_right(self.starts[voice], tick) - 1)
-        if pos.x() < self.view.horizontalScrollBar().value() + self.gutter:
+        voice, tick, event_index, in_gutter = self._place(pos.x(), pos.y())
+        if voice is None:
+            return
+        if in_gutter:
             event_index = max(0, min(self.selection[1], len(self.starts[voice]) - 1))
         self.selection = (voice, event_index)
         self.update()
         self.view.selected.emit(voice, event_index)
+        events = self.project.tracks()[voice]
+        if self.drag_enabled and not in_gutter and event_index < len(events) and not events[event_index].rest:
+            glyph = next((g for g in self.glyphs[voice] if g.index == event_index), None)
+            if glyph is not None:
+                self.drag = {"voice": voice, "index": event_index, "glyph": glyph, "y": pos.y(),
+                             "start": events[event_index].pitch, "pitch": None}
+
+    def mouseMoveEvent(self, event):
+        if self.project is None:
+            return super().mouseMoveEvent(event)
+        pos = event.position()
+        if self.drag is None:
+            choice = self._choice_at(pos.x(), pos.y())
+            if choice is not None:
+                QToolTip.showText(event.globalPosition().toPoint(), choice[2], self)
+            return
+        drag = self.drag
+        if abs(pos.y() - drag["y"]) < 3 and drag["pitch"] is None:
+            return  # A click with a slight wobble is not a drag.
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # Shift moves by semitones from where the note started.
+            start = drag["start"] if drag["start"] is not None else self._pitch_at(drag["voice"], drag["y"])
+            pitch = max(0, min(127, start + round((drag["y"] - pos.y()) / (SPACE / 2))))
+        else:
+            pitch = self._pitch_at(drag["voice"], pos.y())
+        if pitch != drag["pitch"]:
+            drag["pitch"] = pitch
+            self.update()
+            self.view.drag_heard.emit(drag["voice"], pitch)
+
+    def mouseReleaseEvent(self, event):
+        drag, self.drag = self.drag, None
+        if drag is None:
+            return super().mouseReleaseEvent(event)
+        self.update()
+        if drag["pitch"] is not None and drag["pitch"] != drag["start"]:
+            self.view.dragged.emit(drag["voice"], drag["index"], drag["pitch"])
+
+    def contextMenuEvent(self, event):
+        if self.project is None:
+            return
+        pos = event.pos()
+        voice, tick, index, in_gutter = self._place(pos.x(), pos.y())
+        if in_gutter:
+            if voice is not None:
+                self.view.menu_requested.emit("clef", voice, 0, event.globalPos())
+        elif pos.y() < self.first_top - 24:
+            if tick < max(1, self.project.length):
+                self.view.menu_requested.emit("chord", "", tick, event.globalPos())
+        elif voice is not None and index < len(self.starts[voice]):
+            self.selection = (voice, index)
+            self.update()
+            self.view.selected.emit(voice, index)
+            self.view.menu_requested.emit("note", voice, index, event.globalPos())
 
 
 class StaffView(QScrollArea):
     """Horizontally aligned interactive score with an internally frozen clef column."""
     selected = Signal(str, int)
+    menu_requested = Signal(str, str, int, object)   # What was right-clicked, its voice, slot or tick, screen point.
+    dragged = Signal(str, int, int)                  # A note was dragged to a pitch: voice, slot, pitch.
+    drag_heard = Signal(str, int)                    # The pitch under the cursor changed during a drag.
+    picked = Signal(str, int, int)                   # An offered replacement was clicked: voice, slot, pitch.
+    dismissed = Signal()                             # The offered replacements were put away.
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -627,6 +762,18 @@ class StaffView(QScrollArea):
     def set_score(self, project, proposal=None):
         """Show the displayed harmonization of a project, with a pending suggestion over it."""
         self.canvas.rebuild(project, proposal)
+
+    def offer(self, voice, index, offered):
+        """Draw the possible replacements for a note beside it; a click picks one. None puts them away."""
+        canvas = self.canvas
+        if not offered or canvas.project is None or not 0 <= index < len(canvas.starts[voice]):
+            canvas.choices = None
+        else:
+            canvas.choices = (voice, index, canvas.starts[voice][index], list(offered))
+        canvas.update()
+
+    def set_drag(self, enabled):
+        self.canvas.drag_enabled = bool(enabled)
 
     def set_selection(self, voice, index):
         canvas = self.canvas

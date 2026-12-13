@@ -336,12 +336,14 @@ def _progression(score: _Score):
     if score.project.refrain is not None:
         marks.add(score.project.refrain)
     ends = sorted(tick for tick in marks if 0 < tick < score.length) + [score.length]
-    points = [tick for tick, _ in labelled]
+    known = dict(labelled)
     for end in ends:
-        index = bisect_right(points, end - 1) - 1
-        if index < 0:
+        # The chord in force where the phrase ends. A place without a named chord is not judged.
+        index = bisect_right(score.points, end - 1) - 1
+        if index < 0 or score.points[index] not in known:
             continue
-        tick, label = labelled[index]
+        tick = score.points[index]
+        label = known[tick]
         base = parse_label(label)[0]
         if end == score.length:
             if label not in ("I", "i"):

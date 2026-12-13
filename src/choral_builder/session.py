@@ -16,9 +16,9 @@ from .audit import _Score
 from .harmony import Problem, Result, next_alternative, nth
 from .labels import fits, settle, sounding, stray
 from .model import (
-    FERMATA_RANGE, VOICES, Event, Project, Setting, chord_reach, cut_time, default_chords,
+    CLEFS, FERMATA_RANGE, VOICES, Event, Project, Setting, chord_reach, cut_time, default_chords,
     event_starts, extend_chords, fit_voices, location, mend_ties, open_time, phrase_starts,
-    shift_marks, span_of, trim_marks, validate_project,
+    shift_marks, span_of, step_in_key, trim_marks, validate_project,
 )
 from .theory import UNKNOWN, VOICE_NAMES, chord_tones, triads
 
@@ -26,7 +26,8 @@ from .theory import UNKNOWN, VOICE_NAMES, chord_tones, triads
 UNDO_LIMIT = 120
 PENDING = "Accept or reject the suggestion first."
 # What an undo step restores. Title, key, meter and tempo are not edited here.
-_STATE = ("melody", "tune", "phrases", "refrain", "intro_end", "fermatas", "settings", "active", "arrangement")
+_STATE = ("melody", "tune", "phrases", "refrain", "intro_end", "fermatas", "settings", "active", "arrangement",
+          "clefs")
 KINDS = {
     "generate": "Generate SATB",
     "progression": "Alternate progression",
@@ -365,6 +366,40 @@ class Session:
                 label = stray(project, project.tracks(setting), setting.chords, tick)
                 if label:
                     setting.chords = dict(sorted({**setting.chords, tick: label}.items()))
+
+    def head_index(self, voice: str, index: int) -> int:
+        """The slot that starts the tied group a slot belongs to."""
+        track = self.track(voice)
+        while 0 < index < len(track) and track[index].tie:
+            index -= 1
+        return index
+
+    def nudge(self, voice: str, index: int, direction: int, chromatic: bool = False) -> int:
+        """Move a note one step of the key up or down, or one semitone. Returns the new pitch."""
+        track, _ = self._event(voice, index)
+        index = self.head_index(voice, index)
+        pitch = track[index].pitch
+        if track[index].rest or pitch is None:
+            raise Refused("Give the note a pitch first; then it can be moved by steps.")
+        project = self.project
+        pitch = pitch + direction if chromatic else step_in_key(pitch, project.tonic, project.mode, direction)
+        if not 0 <= pitch <= 127:
+            raise Refused("That is as far as pitches go.")
+        self.set_pitch(voice, index, pitch)
+        return pitch
+
+    def set_clef(self, voice: str, clef: str) -> None:
+        """Choose the clef a voice is shown in. The pitches stay as they are."""
+        with self._edit():
+            if voice not in VOICES or clef not in CLEFS:
+                raise Refused("Choose a treble or bass clef for one of the four voices.")
+            project = self.project
+            clefs = {**project.clefs, voice: clef}
+            if project.clef(voice) == clef and voice not in project.clefs:
+                return
+            if clef == ("bass" if voice in ("T", "B") else "treble"):
+                del clefs[voice]   # The usual clef needs no entry.
+            project.clefs = clefs
 
     def clear_pitch(self, voice: str, index: int) -> None:
         """Take the pitch off a note, leaving a gap for the harmonizer or the user to fill."""

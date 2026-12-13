@@ -11,21 +11,26 @@ from __future__ import annotations
 from fractions import Fraction
 
 from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QLineEdit, QMenu, QMessageBox, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .model import (
     FERMATA_DEFAULT, FERMATA_RANGE, PPQ, VOICES, default_chords, degree, location, note_name,
     parse_pitch,
 )
+from .ratings import FAIR, GOOD, POOR, SYMBOLS, chord_at, rate_chords, rate_notes
 from .session import PENDING, Refused, Session
 from .staff import StaffView
-from .theory import triads
+from .theory import display, triads
 
 
 NAMES = {"S": "Soprano", "A": "Alto", "T": "Tenor", "B": "Bass"}
+CLEF_NAMES = {"treble": "Treble clef", "treble8": "Treble clef, sounding an octave lower", "bass": "Bass clef"}
+RATING_COLOURS = {GOOD: "#23804a", FAIR: "#e0a800", POOR: "#c0392b"}
+RATING_WORDS = {GOOD: "recommended", FAIR: "acceptable, less standard", POOR: "not recommended"}
 DURATIONS = (
     ("Whole", 4 * PPQ), ("Half", 2 * PPQ), ("Quarter", PPQ),
     ("Eighth", PPQ // 2), ("16th", PPQ // 4), ("32nd", PPQ // 8),
@@ -50,8 +55,16 @@ def _button(label, action, layout, tip=None):
     return button
 
 
+def _swatch(rating):
+    """A small square in a rating's colour, for a menu line."""
+    square = QPixmap(12, 12)
+    square.fill(QColor(RATING_COLOURS[rating]))
+    return QIcon(square)
+
+
 class Editor(QWidget):
     changed = Signal()            # The score was edited.
+    heard = Signal(str, int)      # A pitch should sound: voice and pitch. The window plays it.
     task_requested = Signal(object)  # A chord edit needs notes found for it; the window runs the search.
 
     def __init__(self, parent=None):
@@ -76,6 +89,11 @@ class Editor(QWidget):
         self.melody_label = QLabel()
         top.addWidget(self.melody_label)
         top.addStretch()
+        self.drag_box = QCheckBox("Drag to edit pitch")
+        self.drag_box.setToolTip("Drag a note up or down to change its pitch. It follows the key; "
+                                 "hold Shift for semitones.")
+        self.drag_box.toggled.connect(self._drag_toggled)
+        top.addWidget(self.drag_box)
         self.undo_button = _button("Undo", self.undo, top)
         self.redo_button = _button("Redo", self.redo, top)
 
@@ -92,6 +110,11 @@ class Editor(QWidget):
         root.addWidget(self.status)
 
         self.staff.selected.connect(self._from_staff)
+        self.staff.menu_requested.connect(self._menu)
+        self.staff.dragged.connect(self._dragged)
+        self.staff.drag_heard.connect(self.heard)
+        self.staff.picked.connect(self._picked)
+        self.staff.dismissed.connect(lambda: self._notice("The note is unchanged."))
         self.voice_box.currentIndexChanged.connect(self._from_combo)
         self.tabs.currentChanged.connect(self._mode_changed)
         for widget in [self.staff, *self.staff.findChildren(QWidget)]:
@@ -174,7 +197,7 @@ class Editor(QWidget):
                 "A locked note is kept by Generate SATB and the alternates")
         entry.addStretch()
         tip = QLabel("Click a sounding slot, then press A–G to enter its pitch and advance. Use ↑ / ↓ to change octave "
-                     "or ← / → to move. Middle C is C4. A harmony note you enter is locked, shown by a small padlock: "
+                     "or ← / → to move, Shift+↑ / ↓ to move the selected note a step of the key and Ctrl+↑ / ↓ a semitone. Middle C is C4. A harmony note you enter is locked, shown by a small padlock: "
                      "the harmonizer works around it. L locks or unlocks, Delete clears the pitch.")
         tip.setWordWrap(True)
         layout.addWidget(tip)
@@ -598,6 +621,127 @@ class Editor(QWidget):
         elif self._run(lambda: self.session.toggle_lock(self.voice, self.index)):
             self._done()
 
+    def _nudge(self, direction, chromatic):
+        if self._current() is None:
+            self._notice("Select the note to move.")
+            return
+        moved = []
+        if self._run(lambda: moved.append(self.session.nudge(self.voice, self.index, direction, chromatic))):
+            self._done()
+            self.heard.emit(self.voice, moved[0])
+
+    def _set_at(self, voice, index, pitch):
+        """Give a note a pitch chosen with the mouse, and keep the cursor on it."""
+        self.voice, self.index = voice, self.session.head_index(voice, index)
+        if self._run(lambda: self.session.set_pitch(self.voice, self.index, pitch)):
+            self._done()
+            return True
+        return False
+
+    def _drag_toggled(self, on):
+        self.staff.set_drag(on)
+        self._focus()
+
+    def _dragged(self, voice, index, pitch):
+        if self.session is not None:
+            self._set_at(voice, index, pitch)
+
+    def _picked(self, voice, index, pitch):
+        if self.session is not None and self._set_at(voice, index, pitch):
+            self.heard.emit(voice, pitch)
+
+    # ------------------------------------------------------------- right-click menus
+
+    def _menu(self, kind, voice, value, where):
+        if self.session is None:
+            return
+        self.staff.offer(voice or self.voice, 0, None)
+        if self.session.proposal is not None:
+            self._notice(PENDING)
+            return
+        if kind == "clef":
+            self._clef_menu(voice, where)
+        elif kind == "chord":
+            self._chord_menu(value, where)
+        elif voice != self.project.melody:
+            self._note_menu(voice, value, where)
+
+    def _popup(self, menu, where):
+        """Show a menu at a screen point and return the entry chosen, or None."""
+        return menu.exec(where)
+
+    def _clef_menu(self, voice, where):
+        menu = QMenu(self)
+        for clef, name in CLEF_NAMES.items():
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(self.project.clef(voice) == clef)
+            action.setData(clef)
+        chosen = self._popup(menu, where)
+        if chosen is not None and self._run(lambda: self.session.set_clef(voice, chosen.data())):
+            self._done()
+
+    def _chord_menu(self, tick, where):
+        project, setting = self.project, self.project.setting
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        menu.addAction(f"Chord at {location(project, tick)}").setEnabled(False)
+        standing = setting.chords.get(tick, "")
+        for label, rating, reason in rate_chords(project, tick):
+            action = menu.addAction(_swatch(rating), f"{SYMBOLS[rating]}  {display(project, label)}")
+            action.setToolTip(f"{RATING_WORDS[rating].capitalize()}. {reason}")
+            action.setCheckable(True)
+            action.setChecked(label == standing and tick in setting.pinned)
+            action.setData(label)
+        menu.addSeparator()
+        menu.addAction("Auto chord (release the pin)").setData("")
+        remove = menu.addAction("Remove this chord change")
+        remove.setData(None)
+        remove.setEnabled(tick != 0 and tick in setting.chords)
+        chosen = self._popup(menu, where)
+        if chosen is None:
+            return
+        self._position = tick
+        label = chosen.data()
+        if label is None:
+            self._chord_edit(lambda: self.session.remove_chord(tick))
+        else:
+            self._chord_edit(lambda: self.session.set_chord(tick, label))
+
+    def _note_menu(self, voice, index, where):
+        project = self.project
+        track = self.session.track(voice)
+        if not 0 <= index < len(track):
+            return
+        tick = sum(event.duration for event in track[:index])
+        offered = rate_notes(project, voice, index)
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        preview = menu.addAction("Preview notes in chord")
+        preview.setData("preview")
+        preview.setEnabled(bool(offered))
+        preview.setToolTip("Show the notes of the chord that lie in this voice's range, rated, and pick one."
+                           if offered else "No chord is assigned here, or the slot is a rest.")
+        menu.addSeparator()
+        lock = menu.addAction("Unlock" if track[index].locked else "Lock")
+        lock.setData("lock")
+        lock.setEnabled(track[index].pitch is not None)
+        clear = menu.addAction("Clear pitch")
+        clear.setData("clear")
+        clear.setEnabled(track[index].pitch is not None)
+        chosen = self._popup(menu, where)
+        chosen = chosen.data() if chosen is not None else None
+        if chosen == "preview":
+            self.staff.offer(voice, self.session.head_index(voice, index), offered)
+            self._notice(f"Notes of {display(project, chord_at(project, tick))} for the {NAMES[voice].lower()}: "
+                         f"{SYMBOLS[GOOD]} green is recommended, {SYMBOLS[FAIR]} yellow is acceptable but less "
+                         f"standard, {SYMBOLS[POOR]} red is not recommended. Click one to use it; click elsewhere "
+                         "or press Esc to cancel. Rest the pointer on a note for the reason.")
+        elif chosen == "lock":
+            self._toggle_lock()
+        elif chosen == "clear":
+            self._clear_pitch()
+
     # ------------------------------------------------------------- chords and form
 
     def _configure_chords(self):
@@ -714,6 +858,14 @@ class Editor(QWidget):
         k = Qt.Key
         ctrl = mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
         shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        if key == k.Key_Escape and self.staff.canvas.choices is not None:
+            self.staff.offer(self.voice, 0, None)
+            self._notice("The note is unchanged.")
+            return True
+        if self.tabs.currentIndex() == 1 and key in (k.Key_Up, k.Key_Down) and (ctrl or shift):
+            # Shift moves the selected note a step of the key, Ctrl a semitone.
+            self._nudge(1 if key == k.Key_Up else -1, bool(ctrl))
+            return True
         if ctrl:
             if key == k.Key_Z:
                 self.redo() if shift else self.undo()
