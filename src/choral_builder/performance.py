@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .model import PPQ, VOICES, Project, Setting, phrase_starts, sections
+from .model import PPQ, VOICES, Project, Variant
 
 
 GREAT_PEDAL = "Allen R-230 · SAT Great, B Pedal"
@@ -19,16 +19,10 @@ PRESETS = {
 }
 INTRODUCTIONS = {
     "none": "No introduction",
-    "written": "Written introduction",
-    "stanza": "Whole stanza",
-    "first_last": "First and last phrase",
-    "last_phrase": "Last phrase",
+    "stanza": "Full stanza introduction",
+    "last_phrase": "Last phrase introduction",
 }
 VOICE_NAMES = {"S": "Soprano", "A": "Alto", "T": "Tenor", "B": "Bass"}
-MAX_REFRAINS = 4
-# A 61-note manual runs from C2 to C7 and a 32-note pedalboard from C2 to G4.
-MANUAL_COMPASS = (36, 96)
-PEDAL_COMPASS = (36, 67)
 
 
 @dataclass(frozen=True)
@@ -51,22 +45,10 @@ class Performance:
     key_signature: str
     name: str
     metronome_clocks: int = 24
-    # (tick, microseconds per quarter) wherever a fermata slows or releases the tempo.
-    tempo_changes: tuple[tuple[int, int], ...] = ()
-
-    def seconds_at(self, tick: int) -> float:
-        """Elapsed time at a tick, following every tempo change."""
-        micros, last, tempo = 0, 0, self.us_per_quarter
-        for change, new_tempo in self.tempo_changes:
-            if change >= tick:
-                break
-            micros += (change - last) * tempo
-            last, tempo = change, new_tempo
-        return (micros + (tick - last) * tempo) / (1_000_000 * PPQ)
 
     @property
     def seconds(self) -> float:
-        return self.seconds_at(self.duration)
+        return self.duration * self.us_per_quarter / (1_000_000 * PPQ)
 
 
 def _routing(channels):
@@ -78,17 +60,19 @@ def _routing(channels):
     return result
 
 
-def _source(project, choice):
-    """The four voices to play: a harmonization or its name, ready-made tracks, or None for the melody alone."""
-    if choice is None:
-        return project.melody_only()
-    if isinstance(choice, dict):
-        return choice
-    if isinstance(choice, str):
-        if choice not in project.settings:
-            raise ValueError(f"The harmonization “{choice}” is unavailable.")
-        choice = project.settings[choice]
-    return project.tracks(choice)
+def _source(project, variant, required_revision=None):
+    if isinstance(variant, str):
+        if variant not in project.variants:
+            raise ValueError(f"The saved harmonization “{variant}” is unavailable.")
+        variant = project.variants[variant]
+    if variant is None:
+        return project.tracks
+    if required_revision is not None and variant.source != required_revision:
+        raise ValueError(
+            f"“{variant.name}” belongs to an earlier score revision. "
+            "Generate or select a harmonization for the current score."
+        )
+    return variant.tracks
 
 
 def _notes_for_track(events):
@@ -110,35 +94,14 @@ def _notes_for_track(events):
         yield pending
 
 
-def _holds(project):
-    """The tick span each fermata stretches, with its factor. A tied note is held whole."""
-    spans = []
-    events = project.tune
-    tick = 0
-    for index, event in enumerate(events):
-        factor = project.fermatas.get(tick)
-        end = tick + event.duration
-        if factor:
-            for later in events[index + 1:]:
-                if not later.tie:
-                    break
-                end += later.duration
-            spans.append((tick, end, float(factor)))
-        tick += event.duration
-    return spans
-
-
-def _append_section(notes, held, tracks, channels, first, last, offset, holds=()):
+def _append_section(notes, tracks, channels, first, last, offset):
     for voice in VOICES:
-        for start, end, pitch in _notes_for_track(tracks.get(voice, [])):
+        for start, end, pitch in _notes_for_track(tracks[voice]):
             if start >= last:
                 break
             if end > first:
                 notes.append(Note(max(first, start) - first + offset,
                                   min(last, end) - first + offset, pitch, channels[voice]))
-    for start, end, factor in holds:
-        if start < last and end > first:
-            held.append((max(first, start) - first + offset, min(last, end) - first + offset, factor))
 
 
 def _shared_unisons(notes):
@@ -173,132 +136,83 @@ def _midi_key(tonic, mode):
     return tonic + ("m" if minor else "")
 
 
-def _make_performance(project, notes, duration, markers, channels, held=()):
+def _make_performance(project, notes, duration, markers, channels):
     if not notes:
         raise ValueError("This selection contains no sounding pitches. Enter pitches or select a harmonization.")
     tempo = round(60_000_000 * PPQ / (project.tempo * project.beat_ticks))
     if not 1 <= tempo <= 0xFFFFFF:
         raise ValueError("This tempo falls outside the Standard MIDI File tempo range.")
-    # A fermata is written as a slower tempo over its note, so the notes keep
-    # their written lengths in the file.
-    changes = {}
-    for start, end, factor in sorted(held):
-        changes[start] = min(0xFFFFFF, round(tempo * factor))
-        changes[end] = tempo
     return Performance(_shared_unisons(notes), duration, tuple(markers), channels, tempo,
                        project.numerator, project.denominator, _midi_key(project.tonic, project.mode),
-                       project.name, min(255, max(1, round(24 * project.beat_ticks / PPQ))),
-                       tuple(sorted(changes.items())))
+                       project.name, min(255, max(1, round(24 * project.beat_ticks / PPQ))))
 
 
-def compile_excerpt(project: Project, choice: Setting | str | dict | None = None, start: int = 0,
+def compile_excerpt(project: Project, variant: Variant | None = None, start: int = 0,
                     end: int | None = None, channels=None) -> Performance:
     channels = _routing(channels)
-    tracks = _source(project, choice)
+    tracks = _source(project, variant)
     length = max((sum(event.duration for event in track) for track in tracks.values()), default=0)
     end = length if end is None else end
     if not 0 <= start < end <= length:
         raise ValueError("Select a nonempty excerpt within the score.")
-    notes, held = [], []
-    _append_section(notes, held, tracks, channels, start, end, 0, _holds(project))
-    return _make_performance(project, notes, end - start, [(0, "Excerpt")], channels, held)
+    notes = []
+    _append_section(notes, tracks, channels, start, end, 0)
+    return _make_performance(project, notes, end - start, [(0, "Excerpt")], channels)
 
 
-def compile_note(project: Project, voice: str, pitch: int, channels=None) -> Performance:
-    """One short note in a voice, for hearing a pitch while it is being chosen."""
-    channels = _routing(channels)
-    return _make_performance(project, [Note(0, PPQ // 2, pitch, channels[voice])], PPQ // 2,
-                             [(0, "Note")], channels)
+def compile_audition(project: Project, variant: Variant | None, voice: str, tick: int,
+                     mode: str) -> Performance | None:
+    """Take a short snapshot of the pitches sounding at one score position."""
+    if mode == "off":
+        return None
+    if mode not in ("note", "chord") or voice not in VOICES:
+        raise ValueError("Choose a voice and a note or chord preview.")
+    tracks = _source(project, variant)
+    channels = _routing(None)
+    notes = []
+    parts = (voice,) if mode == "note" else VOICES
+    for part in parts:
+        for start, end, pitch in _notes_for_track(tracks[part]):
+            if start > tick:
+                break
+            if start <= tick < end:
+                notes.append(Note(0, PPQ, pitch, channels[part]))
+                break
+    if not notes:
+        return None
+    # One synthetic beat lasts 380 ms, independent of tempo or written duration.
+    return Performance(_shared_unisons(notes), PPQ, (), channels, 380_000,
+                       project.numerator, project.denominator,
+                       _midi_key(project.tonic, project.mode), project.name)
 
 
-def stanza_rows(project: Project, stanzas) -> list[dict]:
-    """Each stanza as {'setting', 'refrains', 'refrain_setting'}.
-
-    A bare harmonization name (or None for the melody alone) is the short
-    form: that stanza with the refrain, if the score has one, played once.
-    """
-    has_refrain = sections(project)["refrain"] is not None
-    rows = []
-    for item in stanzas:
-        if isinstance(item, dict):
-            setting = item.get("setting")
-            refrains = item.get("refrains", 1)
-            refrain_setting = item.get("refrain_setting", setting)
-        else:
-            setting, refrains, refrain_setting = item, 1, item
-        if type(refrains) is not int or not 0 <= refrains <= MAX_REFRAINS:
-            raise ValueError(f"Play the refrain between 0 and {MAX_REFRAINS} times after a stanza.")
-        rows.append({"setting": setting, "refrains": refrains if has_refrain else 0,
-                     "refrain_setting": refrain_setting})
-    return rows
-
-
-def introduction_ranges(project: Project, kind: str) -> list[tuple[int, int]]:
-    """The tick ranges an introduction plays, in order."""
-    if kind not in INTRODUCTIONS:
-        raise ValueError("Choose an introduction from the list.")
-    parts = sections(project)
-    end = project.length
-    stanza = parts["stanza"]
-    if kind == "none":
-        return []
-    if kind == "written":
-        if parts["introduction"] is None:
-            raise ValueError("This score has no written introduction. Mark where the stanza starts, "
-                             "or choose another introduction.")
-        return [parts["introduction"]]
-    if kind == "stanza":
-        return [stanza]
-    starts = phrase_starts(project)
-    last = (max(starts), end)
-    if kind == "last_phrase":
-        return [last]
-    later = [tick for tick in starts if tick > stanza[0]]
-    first = (stanza[0], later[0] if later else end)
-    # With one or two phrases the first and last meet, so play straight through.
-    return [(first[0], end)] if first[1] >= last[0] else [first, last]
-
-
-def compile_arrangement(project: Project, *, intro="none", intro_setting=None,
+def compile_arrangement(project: Project, *, intro="none", intro_variant=None,
                         stanzas=(None,), channels=None) -> Performance:
     channels = _routing(channels)
     if not stanzas or len(stanzas) > 99:
         raise ValueError("Choose between 1 and 99 stanzas.")
-    if project.length <= 0:
+    if intro not in INTRODUCTIONS:
+        raise ValueError("Choose an introduction from the list.")
+    end = project.length
+    if end <= 0:
         raise ValueError("Enter a rhythm and pitches before arranging the song.")
-    parts = sections(project)
-    plan = []  # (marker or None, tick range, harmonization)
-    for index, span in enumerate(introduction_ranges(project, intro)):
-        plan.append((None if index else "Introduction", span, intro_setting))
-    for number, row in enumerate(stanza_rows(project, stanzas), 1):
-        plan.append((f"Stanza {number}", parts["stanza"], row["setting"]))
-        for time in range(row["refrains"]):
-            again = f" {time + 1}" if row["refrains"] > 1 else ""
-            plan.append((f"Stanza {number} - Refrain{again}", parts["refrain"], row["refrain_setting"]))
-    notes, held, markers = [], [], []
+    sections = []
+    if intro != "none":
+        start = max((tick for tick in project.phrases if 0 <= tick < end), default=0) if intro == "last_phrase" else 0
+        sections.append(("Introduction", start, intro_variant))
+    sections.extend((f"Stanza {number}", 0, choice) for number, choice in enumerate(stanzas, 1))
+    notes = []
+    markers = []
     offset = 0
-    holds = _holds(project)
-    for label, (first, last), choice in plan:
-        tracks = _source(project, choice)
-        if label:
-            markers.append((offset, label))
-        _append_section(notes, held, tracks, channels, first, last, offset, holds)
-        offset += last - first
-    return _make_performance(project, notes, offset, markers, channels, held)
-
-
-def compass_misses(performance: Performance) -> int:
-    """How many notes the organ has no key for.
-
-    The bass counts as a pedal part when no other voice shares its channel.
-    """
-    routed = list(performance.channels.values())
-    pedal = performance.channels["B"] if routed.count(performance.channels["B"]) == 1 else None
-    misses = 0
-    for note in performance.notes:
-        low, high = PEDAL_COMPASS if note.channel == pedal else MANUAL_COMPASS
-        misses += not low <= note.pitch <= high
-    return misses
+    fingerprint = project.fingerprint()
+    for label, start, choice in sections:
+        tracks = _source(project, choice, fingerprint)
+        markers.append((offset, label))
+        if project.refrain is not None and start <= project.refrain < end:
+            markers.append((offset + project.refrain - start, f"{label} - Refrain"))
+        _append_section(notes, tracks, channels, start, end, offset)
+        offset += end - start
+    return _make_performance(project, notes, offset, markers, channels)
 
 
 def write_midi(performance: Performance, path: str | Path):
@@ -312,15 +226,10 @@ def write_midi(performance: Performance, path: str | Path):
                                       denominator=performance.denominator,
                                       clocks_per_click=performance.metronome_clocks))
     conductor.append(mido.MetaMessage("key_signature", key=performance.key_signature))
-    changes = dict(performance.tempo_changes)
-    changes.setdefault(0, performance.us_per_quarter)
-    timeline = [(tick, 0, mido.MetaMessage("set_tempo", tempo=tempo)) for tick, tempo in changes.items()
-                if tick < performance.duration or tick == 0]
-    timeline += [(tick, 1, mido.MetaMessage("marker", text=label)) for tick, label in performance.markers]
+    conductor.append(mido.MetaMessage("set_tempo", tempo=performance.us_per_quarter))
     previous = 0
-    for tick, _, message in sorted(timeline, key=lambda item: item[:2]):
-        message.time = tick - previous
-        conductor.append(message)
+    for tick, label in sorted(performance.markers, key=lambda item: item[0]):
+        conductor.append(mido.MetaMessage("marker", text=label, time=tick - previous))
         previous = tick
     conductor.append(mido.MetaMessage("end_of_track", time=performance.duration - previous))
     per_channel = defaultdict(list)

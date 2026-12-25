@@ -1,6 +1,6 @@
 {
   "format": "choral-builder",
-  "version": 2,
+  "version": 1,
   "ppq": 96,
   "project": {
     "name": "Morning Response",
@@ -11,200 +11,618 @@
     "tempo": 88,
     "beat_ticks": 96,
     "pickup": 96,
-    "melody": {
-      "voice": "S",
-      "events": [
+    "melody": "S",
+    "tracks": {
+      "S": [
         {
           "duration": 96,
           "pitch": 67,
+          "rest": false,
+          "tie": false,
           "spelling": "G4"
         },
         {
           "duration": 192,
           "pitch": 64,
+          "rest": false,
+          "tie": false,
           "spelling": "E4"
         },
         {
           "duration": 192,
           "pitch": 65,
+          "rest": false,
+          "tie": false,
           "spelling": "F4"
         },
         {
           "duration": 192,
           "pitch": 67,
+          "rest": false,
+          "tie": false,
           "spelling": "G4"
         },
         {
           "duration": 96,
           "pitch": 74,
+          "rest": false,
+          "tie": false,
           "spelling": "D5"
         },
         {
           "duration": 96,
           "pitch": 71,
+          "rest": false,
+          "tie": false,
           "spelling": "B4"
         },
         {
           "duration": 192,
           "pitch": 72,
+          "rest": false,
+          "tie": false,
           "spelling": "C5"
         },
         {
           "duration": 192,
           "pitch": 69,
+          "rest": false,
+          "tie": false,
           "spelling": "A4"
         },
         {
           "duration": 192,
           "pitch": 74,
+          "rest": false,
+          "tie": false,
           "spelling": "D5"
         },
         {
           "duration": 96,
           "pitch": 72,
+          "rest": false,
+          "tie": false,
           "spelling": "C5"
         }
+      ],
+      "A": [
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        }
+      ],
+      "T": [
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": true,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        }
+      ],
+      "B": [
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 192,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        },
+        {
+          "duration": 96,
+          "pitch": null,
+          "rest": false,
+          "tie": false,
+          "spelling": ""
+        }
       ]
+    },
+    "chords": {
+      "0": "",
+      "96": "",
+      "288": "",
+      "480": "",
+      "672": "",
+      "768": "",
+      "864": "",
+      "1056": "",
+      "1248": "",
+      "1440": "I"
     },
     "phrases": [
       0,
       768
     ],
     "refrain": null,
-    "intro_end": 0,
-    "fermatas": {},
-    "settings": [
-      {
+    "variants": {
+      "Classic": {
         "name": "Classic",
-        "voices": {
+        "tracks": {
+          "S": [
+            {
+              "duration": 96,
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": "G4"
+            },
+            {
+              "duration": 192,
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": "E4"
+            },
+            {
+              "duration": 192,
+              "pitch": 65,
+              "rest": false,
+              "tie": false,
+              "spelling": "F4"
+            },
+            {
+              "duration": 192,
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": "G4"
+            },
+            {
+              "duration": 96,
+              "pitch": 74,
+              "rest": false,
+              "tie": false,
+              "spelling": "D5"
+            },
+            {
+              "duration": 96,
+              "pitch": 71,
+              "rest": false,
+              "tie": false,
+              "spelling": "B4"
+            },
+            {
+              "duration": 192,
+              "pitch": 72,
+              "rest": false,
+              "tie": false,
+              "spelling": "C5"
+            },
+            {
+              "duration": 192,
+              "pitch": 69,
+              "rest": false,
+              "tie": false,
+              "spelling": "A4"
+            },
+            {
+              "duration": 192,
+              "pitch": 74,
+              "rest": false,
+              "tie": false,
+              "spelling": "D5"
+            },
+            {
+              "duration": 96,
+              "pitch": 72,
+              "rest": false,
+              "tie": false,
+              "spelling": "C5"
+            }
+          ],
           "A": [
             {
               "duration": 96,
-              "pitch": 64
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 64
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 67
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 67
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 67
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 65
+              "pitch": 65,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 67
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 64
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             }
           ],
           "T": [
             {
               "duration": 96,
-              "rest": true
+              "pitch": null,
+              "rest": true,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 55
+              "pitch": 55,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 57
+              "pitch": 57,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 59
+              "pitch": 59,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 62
+              "pitch": 62,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 64
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 59
+              "pitch": 59,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             }
           ],
           "B": [
             {
               "duration": 96,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 53
+              "pitch": 53,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 43
+              "pitch": 43,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 43
+              "pitch": 43,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 53
+              "pitch": 53,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 43
+              "pitch": 43,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             }
           ]
         },
@@ -220,141 +638,305 @@
           "1248": "V",
           "1440": "I"
         },
-        "pinned": [
-          1440
-        ]
+        "source": "ee824e2f02a79af4005bdaf102567d2eaa8cb2f1285ed6e9b335ced213792202",
+        "score": 16.905999999999995
       },
-      {
+      "Alternate": {
         "name": "Alternate",
-        "voices": {
+        "tracks": {
+          "S": [
+            {
+              "duration": 96,
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": "G4"
+            },
+            {
+              "duration": 192,
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": "E4"
+            },
+            {
+              "duration": 192,
+              "pitch": 65,
+              "rest": false,
+              "tie": false,
+              "spelling": "F4"
+            },
+            {
+              "duration": 192,
+              "pitch": 67,
+              "rest": false,
+              "tie": false,
+              "spelling": "G4"
+            },
+            {
+              "duration": 96,
+              "pitch": 74,
+              "rest": false,
+              "tie": false,
+              "spelling": "D5"
+            },
+            {
+              "duration": 96,
+              "pitch": 71,
+              "rest": false,
+              "tie": false,
+              "spelling": "B4"
+            },
+            {
+              "duration": 192,
+              "pitch": 72,
+              "rest": false,
+              "tie": false,
+              "spelling": "C5"
+            },
+            {
+              "duration": 192,
+              "pitch": 69,
+              "rest": false,
+              "tie": false,
+              "spelling": "A4"
+            },
+            {
+              "duration": 192,
+              "pitch": 74,
+              "rest": false,
+              "tie": false,
+              "spelling": "D5"
+            },
+            {
+              "duration": 96,
+              "pitch": 72,
+              "rest": false,
+              "tie": false,
+              "spelling": "C5"
+            }
+          ],
           "A": [
             {
               "duration": 96,
-              "pitch": 64
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 62
+              "pitch": 62,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 62
+              "pitch": 62,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 62
+              "pitch": 62,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 64
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 62
+              "pitch": 62,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 64
+              "pitch": 64,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             }
           ],
           "T": [
             {
               "duration": 96,
-              "rest": true
+              "pitch": null,
+              "rest": true,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 55
+              "pitch": 55,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 57
+              "pitch": 57,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 59
+              "pitch": 59,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 59
+              "pitch": 59,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 55
+              "pitch": 55,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 55
+              "pitch": 55,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 57
+              "pitch": 57,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 59
+              "pitch": 59,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 60
+              "pitch": 60,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             }
           ],
           "B": [
             {
               "duration": 96,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 53
+              "pitch": 53,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 43
+              "pitch": 43,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 43
+              "pitch": 43,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 43
+              "pitch": 43,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 53
+              "pitch": 53,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 192,
-              "pitch": 43
+              "pitch": 43,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             },
             {
               "duration": 96,
-              "pitch": 48
+              "pitch": 48,
+              "rest": false,
+              "tie": false,
+              "spelling": ""
             }
           ]
         },
@@ -370,31 +952,23 @@
           "1248": "V",
           "1440": "I"
         },
-        "pinned": [
-          1440
-        ]
+        "source": "ee824e2f02a79af4005bdaf102567d2eaa8cb2f1285ed6e9b335ced213792202",
+        "score": 16.986
       }
-    ],
-    "active": "Classic",
+    },
     "arrangement": {
       "intro": "last_phrase",
+      "intro_variant": "Classic",
+      "stanzas": [
+        "Classic",
+        "Alternate"
+      ],
       "channels": {
         "S": 1,
         "A": 2,
         "T": 2,
         "B": 3
-      },
-      "intro_setting": "Classic",
-      "stanzas": [
-        {
-          "setting": "Classic",
-          "refrains": 1
-        },
-        {
-          "setting": "Alternate",
-          "refrains": 1
-        }
-      ]
+      }
     }
   }
 }
