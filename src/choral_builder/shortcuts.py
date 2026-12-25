@@ -19,11 +19,11 @@ from .model import Project, note_name
 from .pitch import shifted_pitch
 
 
-SCORE = frozenset(("rhythm", "pitch", "form", "variant"))
-SOURCE = SCORE - {"variant"}
+EDITABLE = frozenset(("rhythm", "pitch", "form"))
+PREVIEW = frozenset(("preview",))
+SCORE = EDITABLE | PREVIEW
 RHYTHM = frozenset(("rhythm",))
 PITCH = frozenset(("pitch",))
-VARIANT = frozenset(("variant",))
 MOD = Qt.KeyboardModifier
 KEY = Qt.Key
 PORTABLE = QKeySequence.SequenceFormat.PortableText
@@ -58,31 +58,37 @@ COMMANDS = []
 for unit, label, modifier, wheel_default in PITCH_UNITS:
     for direction in ("Up", "Down"):
         COMMANDS.append(Command(f"{unit}_{direction.lower()}", f"{label} {direction.lower()}",
-                                f"{modifier}+{direction}", "Pitch editing"))
-    COMMANDS.append(Command(unit, f"{label} · wheel", wheel_default, "Pitch editing", wheel=True))
+                                f"{modifier}+{direction}", "Pitch editing", EDITABLE))
+    COMMANDS.append(Command(unit, f"{label} · wheel", wheel_default, "Pitch editing", EDITABLE, wheel=True))
 
 COMMANDS.extend([
     Command("voice_S", "Select soprano", "Ctrl+1", "Navigation"),
     Command("voice_A", "Select alto", "Ctrl+2", "Navigation"),
     Command("voice_T", "Select tenor", "Ctrl+3", "Navigation"),
     Command("voice_B", "Select bass", "Ctrl+4", "Navigation"),
-    Command("previous_blank", "Previous unpitched note", "Shift+Left", "Navigation", SOURCE),
-    Command("next_blank", "Next unpitched note", "Shift+Right", "Navigation", SOURCE),
-    Command("last_pitch", "Select last entered pitch", "F6", "Navigation", SOURCE),
-    Command("rhythm", "Open Rhythm", "F2", "Navigation"),
-    Command("pitch", "Open Pitch", "F3", "Navigation"),
-    Command("form", "Open Harmony and form", "F4", "Navigation"),
+    Command("previous_blank", "Previous unpitched note", "Shift+Left", "Navigation", EDITABLE),
+    Command("next_blank", "Next unpitched note", "Shift+Right", "Navigation", EDITABLE),
+    Command("last_pitch", "Select last entered pitch", "F6", "Navigation", EDITABLE),
+    Command("rhythm", "Open Rhythm", "F2", "Navigation", EDITABLE),
+    Command("pitch", "Open Pitch", "F3", "Navigation", EDITABLE),
+    Command("form", "Open Harmony and form", "F4", "Navigation", EDITABLE),
     Command("tie", "Tie or untie", "T", "Rhythm entry", RHYTHM),
     Command("split", "Split selected slot", "S", "Rhythm entry", RHYTHM),
     Command("merge", "Merge with next slot", "M", "Rhythm entry", RHYTHM),
-    Command("generate", "Generate SATB", "Ctrl+H", "Harmony"),
-    Command("voicing", "Alternate voicing", "V", "Harmony", VARIANT),
-    Command("progression", "Alternate progression", "P", "Harmony", VARIANT),
+    Command("generate", "Generate SATB", "Ctrl+H", "Harmony", EDITABLE),
+    Command("voicing", "Alternate voicing", "V", "Harmony", EDITABLE),
+    Command("progression", "Alternate progression", "P", "Harmony", EDITABLE),
+    Command("gaps", "Harmonize gaps", "Ctrl+Shift+H", "Harmony", EDITABLE),
+    Command("check", "Check displayed score", "F7", "Harmony"),
+    Command("previous", "Previous suggestion", "PgUp", "Suggestions", PREVIEW),
+    Command("next", "Next suggestion", "PgDown", "Suggestions", PREVIEW),
+    Command("accept", "Accept suggestion", "Ctrl+Enter", "Suggestions", PREVIEW),
+    Command("reject", "Reject suggestion", "Ctrl+Backspace", "Suggestions", PREVIEW),
     Command("play", "Play from selection or stop", "Space", "Playback"),
     Command("phrase", "Play selected phrase", "Shift+Space", "Playback"),
     Command("chord", "Hear sounding chord", "Enter", "Playback"),
     Command("note", "Hear selected note", "Shift+Enter", "Playback"),
-    Command("export", "Arrange and export MIDI", "Ctrl+Shift+E", "Project"),
+    Command("export", "Arrange and export MIDI", "Ctrl+Shift+E", "Project", EDITABLE),
 ])
 BY_NAME = {command.name: command for command in COMMANDS}
 
@@ -91,11 +97,14 @@ BY_NAME = {command.name: command for command in COMMANDS}
 FIXED = [
     ("New score", "Ctrl+N", SCORE), ("Open score", "Ctrl+O", SCORE),
     ("Save", "Ctrl+S", SCORE), ("Save as", "Ctrl+Shift+S", SCORE),
-    ("Keyboard & Mouse", "Ctrl+,", SCORE), ("Undo", "Ctrl+Z", SCORE),
-    ("Undo", "Backspace", SCORE), ("Redo", "Ctrl+Y", SCORE),
-    ("Redo", "Ctrl+Shift+Z", SCORE), ("Previous slot", "Left", SCORE),
+    ("Keyboard & Mouse", "Ctrl+,", SCORE), ("Undo", "Ctrl+Z", EDITABLE),
+    ("Undo", "Backspace", EDITABLE), ("Redo", "Ctrl+Y", EDITABLE),
+    ("Redo", "Ctrl+Shift+Z", EDITABLE), ("Previous slot", "Left", SCORE),
     ("Next slot", "Right", SCORE), ("Toggle rest entry", "R", RHYTHM),
+    ("Delete slot", "Del", RHYTHM),
+    ("Lock or unlock harmony note", "L", PITCH), ("Clear pitch", "Del", PITCH),
     ("Raise entry octave", "Up", PITCH), ("Lower entry octave", "Down", PITCH),
+    ("Cancel chord-note choices", "Esc", EDITABLE),
 ]
 RESERVED = {(key, modes): label for label, key, modes in FIXED}
 for digit, symbol in zip("123456", "!@#$%^"):
@@ -104,6 +113,10 @@ for digit, symbol in zip("123456", "!@#$%^"):
 for letter in "ABCDEFG":
     RESERVED[letter, PITCH] = RESERVED["Shift+" + letter, PITCH] = "Pitch entry"
 RESERVED["Shift+R", RHYTHM] = "Rest entry"
+RESERVED["Shift+L", PITCH] = "Lock or unlock harmony note"
+for key in ("Shift+Del", "Delete", "Shift+Delete"):
+    RESERVED[key, RHYTHM] = "Delete slot"
+    RESERVED[key, PITCH] = "Clear pitch"
 for shortcut in ("Tab", "Shift+Tab", "Backtab", "Shift+Backtab", "Esc", "Alt+F4",
                  "Alt+F", "Alt+E", "Alt+H", "Alt+S"):
     RESERVED[shortcut, SCORE] = "Menu or window navigation"
@@ -180,6 +193,7 @@ class Shortcuts:
             if not isinstance(saved, dict):
                 continue
             bindings = getattr(prefs, name)
+            custom = set()
             for action in bindings:
                 if action not in saved:
                     continue
@@ -187,10 +201,20 @@ class Shortcuts:
                 canonical = _canonical(binding, name == "wheels")
                 if binding == "" or (canonical and not prefs.reserved(action, canonical)):
                     bindings[action] = canonical
-            # Invalid hand-edited settings must never trigger two actions at once.
-            for action, binding in bindings.items():
-                if prefs.conflicts(action, binding):
+                    if canonical != BY_NAME[action].default:
+                        custom.add(action)
+            # Existing personal shortcuts take precedence over newly added defaults.
+            # A former view-specific shortcut may now overlap an editing shortcut.
+            taken = {}
+            for action in sorted(bindings, key=lambda command: command not in custom):
+                binding = bindings[action]
+                if not binding:
+                    continue
+                modes = taken.setdefault(binding, set())
+                if modes & BY_NAME[action].modes:
                     bindings[action] = ""
+                else:
+                    modes.update(BY_NAME[action].modes)
         return prefs
 
     def save(self, store=None):
@@ -212,7 +236,7 @@ class Shortcuts:
                      if key == name and mode in BY_NAME[action].modes), None)
 
     def wheel_action(self, event, mode):
-        if mode not in SCORE:
+        if mode not in EDITABLE:
             return None
         name = _wheel_name(event)
         if not name:
@@ -229,6 +253,8 @@ class Shortcuts:
         key = self.keys[action]
         unit, _, direction = action.rpartition("_")
         if unit in self.wheels and self.wheels[unit]:
+            if self.reverse:
+                direction = "down" if direction == "up" else "up"
             return " or ".join(filter(None, (key, self.wheels[unit] + " " + direction)))
         return key
 
@@ -486,8 +512,8 @@ class ShortcutDialog(QDialog):
     def _fill(self, *_):
         selected = self._command()
         selected_row = 0
-        mode_names = {SCORE: "Score", RHYTHM: "Rhythm", PITCH: "Pitch",
-                      SOURCE: "Source score", VARIANT: "Harmonization"}
+        mode_names = {SCORE: "Score or suggestion", RHYTHM: "Rhythm", PITCH: "Pitch",
+                      EDITABLE: "Editing score", PREVIEW: "Suggestion"}
         rows = [(command.label, self.preferences.binding(command.name), mode_names[command.modes],
                  command.category, command.name) for command in COMMANDS]
         rows.extend((label, key, mode_names[modes], "Fixed shortcuts", "") for label, key, modes in FIXED)

@@ -4,6 +4,7 @@ import os
 import sys
 import unittest
 from unittest.mock import patch
+from copy import deepcopy
 
 if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -11,10 +12,11 @@ if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.env
 from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from choral_builder.app import MainWindow
 from choral_builder.model import Event, PPQ, Project
+from helpers import score, suggest
 from choral_builder.shortcuts import ShortcutDialog, Shortcuts
 
 K = Qt.Key
@@ -35,7 +37,6 @@ class GestureTests(unittest.TestCase):
         self.app.processEvents()
 
     def tearDown(self):
-        self.window.candidate = None
         self.window.dirty = False
         self.window.close()
         self.window.deleteLater()
@@ -51,45 +52,41 @@ class GestureTests(unittest.TestCase):
 
     def test_saved_setting_edit_and_grouped_undo(self):
         w, e = self.window, self.editor
-        original = w.current
-        e.staff.selected.emit("S", 0)
-        self.wheel(CTRL)
-        self.assertIn("Edit source", e.status.text())
-        self.assertIsNone(w.candidate)
+        original = deepcopy(w.project)
         canvas = e.staff.canvas
         QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, M.NoModifier,
                          QPoint(round(canvas.coords[PPQ]), canvas.first_top + canvas.row_gap + 24))
         self.assertEqual((e.voice, e.index), ("A", 1))
         self.wheel(CTRL, 40)
-        self.assertIsNone(w.candidate)
+        self.assertEqual(w.project, original)
         self.wheel(CTRL, 80)
         self.wheel(CTRL)
         self.wheel(CTRL, phase=Qt.ScrollPhase.ScrollMomentum)
-        self.assertEqual(original.tracks["A"][1].pitch, 60)
-        self.assertEqual(w.current.tracks["A"][1].pitch, 64)
+        self.assertEqual(original.tracks()["A"][1].pitch, 60)
+        self.assertEqual(w.project.tracks()["A"][1].pitch, 64)
         self.key(K.Key_Z, CTRL)
-        self.assertIs(w.current, original)
-        self.assertIsNone(w.candidate)
+        self.assertFalse(w.project.tracks()["A"][1].locked)
+        self.assertEqual(w.project, original)
         self.key(K.Key_Y, CTRL)
-        self.assertEqual(w.current.tracks["A"][1].pitch, 64)
+        self.assertEqual(w.project.tracks()["A"][1].pitch, 64)
         self.wheel(ALT, -120)
-        self.assertEqual(w.current.tracks["A"][1].pitch, 63)
+        self.assertEqual(w.project.tracks()["A"][1].pitch, 63)
         self.key(K.Key_Z, CTRL)
-        self.assertEqual(w.current.tracks["A"][1].pitch, 64)
+        self.assertEqual(w.project.tracks()["A"][1].pitch, 64)
 
     def test_sustained_slot_keeps_time_when_changing_parts_and_previewing(self):
         p = Project("Hold")
-        p.tracks["S"] = [Event(PPQ, 67), Event(PPQ, 69)]
-        p.tracks["A"] = [Event(2 * PPQ, 60)]
+        p.tune = [Event(PPQ, 67), Event(PPQ, 69)]
+        p.setting.voices["A"] = [Event(2 * PPQ, 60)]
         self.window.populate(p, None)
         self.editor.staff.selected.emit("S", 1)
         self.key(K.Key_2, CTRL)
         self.assertEqual((self.editor.voice, self.editor.index, self.editor.selected_tick()), ("A", 0, PPQ))
         with patch.object(self.window.player, "audition") as hear:
             self.key(K.Key_Return)
-            hear.assert_called_once_with(p, None, "A", PPQ, "chord")
+            hear.assert_called_once_with(p, p.tracks(), "A", PPQ, "chord")
             self.key(K.Key_Enter, SHIFT)
-            hear.assert_called_with(p, None, "A", PPQ, "note")
+            hear.assert_called_with(p, p.tracks(), "A", PPQ, "note")
         self.key(K.Key_1, CTRL)
         self.assertEqual((self.editor.voice, self.editor.index), ("S", 1))
 
@@ -102,9 +99,9 @@ class GestureTests(unittest.TestCase):
             QTest.keyRelease(e.staff, K.Key_Alt)
             self.app.processEvents()
             self.assertTrue(e.staff.hasFocus())
-            self.assertEqual(self.window.current.tracks["A"][1].pitch, pitch)
+            self.assertEqual(self.window.project.tracks()["A"][1].pitch, pitch)
         self.key(K.Key_Z, CTRL)
-        self.assertEqual(self.window.current.tracks["A"][1].pitch, 61)
+        self.assertEqual(self.window.project.tracks()["A"][1].pitch, 61)
 
     def test_apply_settings_returns_wheel_focus_to_score(self):
         def apply_dialog():
@@ -123,12 +120,12 @@ class GestureTests(unittest.TestCase):
             save.assert_called_once()
         self.assertTrue(self.editor.staff.hasFocus())
         self.wheel(CTRL)
-        self.assertEqual(self.window.current.tracks["A"][1].pitch, 58)
+        self.assertEqual(self.window.project.tracks()["A"][1].pitch, 58)
 
     def test_ties_focus_and_unassigned_modifiers(self):
         e = self.editor
         p = Project("Tied notes")
-        p.tracks["S"] = [Event(PPQ, 64), Event(PPQ, 64, tie=True), Event(PPQ, rest=True)]
+        p.tune = [Event(PPQ, 64), Event(PPQ, 64, tie=True), Event(PPQ, rest=True)]
         self.window.populate(p, None)
         self.key(K.Key_F3)
         e.staff.selected.emit("S", 1)
@@ -142,18 +139,18 @@ class GestureTests(unittest.TestCase):
         self.wheel(CTRL | ALT)
         self.assertFalse(self.window.dirty)
         self.wheel(ALT)
-        self.assertEqual([n.pitch for n in p.tracks["S"]], [65, 65, None])
+        self.assertEqual([n.pitch for n in p.tune], [65, 65, None])
         self.key(K.Key_Z, CTRL)
-        self.assertEqual([n.pitch for n in p.tracks["S"]], [64, 64, None])
+        self.assertEqual([n.pitch for n in p.tune], [64, 64, None])
         self.key(K.Key_Right)
         self.wheel(CTRL)
-        self.assertIsNone(p.tracks["S"][2].pitch)
+        self.assertIsNone(p.tune[2].pitch)
         self.assertFalse(e.undo_button.isEnabled())
 
     def test_keyboard_entry_and_preferences(self):
         e = self.editor
         p = Project("Two slots")
-        p.tracks["S"] = [Event(PPQ), Event(PPQ)]
+        p.tune = [Event(PPQ), Event(PPQ)]
         self.window.populate(p, None)
         self.key(K.Key_F3)
         self.key(K.Key_E)
@@ -161,7 +158,7 @@ class GestureTests(unittest.TestCase):
         self.key(K.Key_F6)
         self.assertEqual(e.index, 0)
         self.key(K.Key_Up, SHIFT)
-        self.assertEqual(p.tracks["S"][0].pitch, 65)
+        self.assertEqual(p.tune[0].pitch, 65)
         prefs = Shortcuts(reverse=True, group=False, feedback="off")
         prefs.keys["scale_up"] = "F8"
         prefs.wheels["whole"] = "Shift+Wheel"
@@ -169,39 +166,85 @@ class GestureTests(unittest.TestCase):
         self.key(K.Key_Up, SHIFT)
         self.assertEqual(e.octave.value(), 4)
         self.key(K.Key_F8)
-        self.assertEqual(p.tracks["S"][0].pitch, 67)
+        self.assertEqual(p.tune[0].pitch, 67)
         self.wheel(CTRL)
         self.wheel(SHIFT)
         self.wheel(SHIFT)
-        self.assertEqual(p.tracks["S"][0].pitch, 63)
+        self.assertEqual(p.tune[0].pitch, 63)
         self.key(K.Key_Z, CTRL)
-        self.assertEqual(p.tracks["S"][0].pitch, 65)
+        self.assertEqual(p.tune[0].pitch, 65)
         self.key(K.Key_Up, CTRL | SHIFT)
-        self.assertEqual(p.tracks["S"][0].pitch, 77)
+        self.assertEqual(p.tune[0].pitch, 77)
         self.key(K.Key_Right, SHIFT)
         self.assertEqual(e.index, 1)
 
-    def test_manual_copy_survives_browsing_and_cancelled_replacement(self):
+    def test_manual_edit_changes_only_active_layer_and_melody_is_shared(self):
         w = self.window
+        w._change(lambda: w.session.add_setting("Copy"))
         self.editor.staff.selected.emit("A", 1)
         self.key(K.Key_Up, CTRL)
-        manual = w.candidate
-        self.assertIsNotNone(manual)
-        self.key(K.Key_F3)
-        self.assertIsNone(w.current)
+        self.assertEqual(w.project.setting.voices["A"][1].pitch, 62)
+        self.assertTrue(w.project.setting.voices["A"][1].locked)
+        self.assertEqual(w.project.settings["Classic"].voices["A"][1].pitch, 60)
         self.editor.staff.selected.emit("S", 1)
         self.key(K.Key_Down, ALT)
-        self.assertIs(w.candidate, manual)
+        changed_pitch = w.project.tune[1].pitch
+        w.views.setCurrentIndex(0)
+        self.assertEqual(w.project.tracks()["S"][1].pitch, changed_pitch)
+        self.assertEqual(w.project.tracks()["A"][1].pitch, 60)
         self.key(K.Key_Z, CTRL)
-        w.views.setCurrentIndex(1)
+        self.assertEqual(w.project.active, "Copy")
+        self.assertEqual(w.project.tune[1].pitch, changed_pitch + 1)
+        self.assertEqual(w.project.setting.voices["A"][1].pitch, 62)
+
+    def test_suggestion_can_be_selected_played_and_accepted_but_not_edited(self):
+        w = self.window
+        p = score([72, 72, 71, 72, 74, 76, 74, 72])
+        w.populate(p, None)
+        def propose():
+            suggest(w.session, "generate")
+            w.editor.refresh()
+            w.update_controls()
+        propose()
+        canvas = w.editor.staff.canvas
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, M.NoModifier,
+                         QPoint(round(canvas.coords[2 * PPQ]), canvas.first_top + canvas.row_gap + 24))
+        self.assertEqual((w.editor.voice, w.editor.index), ("A", 2))
+        with patch.object(w.player, "audition") as hear:
+            self.key(K.Key_Return)
+            hear.assert_called_once_with(p, w.session.proposed_tracks(), "A", 2 * PPQ, "chord")
+        before = deepcopy(w.session.proposed_tracks())
+        self.wheel(CTRL)
+        self.key(K.Key_Up, ALT)
+        self.assertEqual(w.session.proposed_tracks(), before)
+        self.assertFalse(p.setting.voices["A"])
+        self.assertFalse(w.dirty)
+        self.key(K.Key_Backspace, CTRL)
+        self.assertIsNone(w.session.proposal)
+        self.assertFalse(p.setting.voices["A"])
+        propose()
+        self.key(K.Key_Return, CTRL)
+        self.assertIsNone(w.session.proposal)
+        self.assertEqual(p.tracks(), before)
+        self.key(K.Key_Z, CTRL)
+        self.assertFalse(p.setting.voices["A"])
+
+    def test_shift_keypad_navigation_keeps_dotted_duration_entry(self):
+        p = Project("Keypad")
+        self.window.populate(p, None)
+        self.key(K.Key_Down, SHIFT | M.KeypadModifier)
+        self.assertEqual([n.duration for n in p.tune], [3 * PPQ])
+
+    def test_wheel_timeout_separates_edits_without_splitting_an_undo(self):
         self.editor.staff.selected.emit("A", 1)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel) as ask:
-            self.wheel(ALT)
-            self.key(K.Key_H, CTRL)
-            self.assertEqual(ask.call_count, 2)
-        self.assertIs(w.candidate, manual)
-        self.assertEqual(w.current.name, "Classic")
-        self.assertIsNone(w.job)
+        self.wheel(CTRL)
+        self.wheel(CTRL)
+        QTest.qWait(430)
+        self.wheel(CTRL)
+        self.key(K.Key_Z, CTRL)
+        self.assertEqual(self.window.project.tracks()["A"][1].pitch, 64)
+        self.key(K.Key_Z, CTRL)
+        self.assertEqual(self.window.project.tracks()["A"][1].pitch, 60)
 
     def test_automatic_feedback_uses_last_change_and_stops_on_view_change(self):
         w = self.window
@@ -212,9 +255,9 @@ class GestureTests(unittest.TestCase):
             self.wheel(ALT, -120)
             self.assertTrue(w.feedback_timer.isActive())
             QTest.qWait(180)
-            hear.assert_called_once_with(w.project, w.current, "A", PPQ, "chord")
+            hear.assert_called_once_with(w.project, w.project.tracks(), "A", PPQ, "chord")
             self.wheel(CTRL)
-            self.key(K.Key_F2)
+            w.views.setCurrentIndex(1)
             self.assertFalse(w.feedback_timer.isActive())
 
 

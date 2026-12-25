@@ -1,5 +1,6 @@
 """Qt shortcut recording, mode conflicts and per-user persistence."""
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -14,7 +15,7 @@ from PySide6.QtGui import QKeyEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from choral_builder.shortcuts import ShortcutDialog, Shortcuts
+from choral_builder.shortcuts import STORAGE_KEY, ShortcutDialog, Shortcuts
 
 
 def wheel(modifiers, delta=120, pixels=0, phase=Qt.ScrollPhase.ScrollUpdate):
@@ -57,8 +58,10 @@ class ShortcutTests(unittest.TestCase):
         restored = Shortcuts.load(self.store)
         self.assertEqual(restored, d.preferences)
         self.assertNotEqual(self.original, restored)
-        self.assertEqual(restored.wheel_action(wheel(mod.ShiftModifier), "variant"), "whole")
-        self.assertIsNone(restored.wheel_action(wheel(mod.ControlModifier), "variant"))
+        self.assertEqual(restored.wheel_action(wheel(mod.ShiftModifier), "form"), "whole")
+        self.assertIsNone(restored.wheel_action(wheel(mod.ControlModifier), "pitch"))
+        self.assertIsNone(restored.wheel_action(wheel(mod.ShiftModifier), "preview"))
+        self.assertIn("Shift+Wheel down", restored.label("whole_up"))
         self.assertEqual(restored.key_action(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F8, mod.NoModifier),
                                              "rhythm"), "whole_up")
 
@@ -68,7 +71,10 @@ class ShortcutTests(unittest.TestCase):
         self.assertTrue(p.reserved("whole_up", "C"))
         self.assertFalse(p.reserved("merge", "C"))
         self.assertTrue(p.reserved("merge", "R"))
-        self.assertFalse(p.conflicts("voicing", "S"))
+        self.assertEqual(p.conflicts("voicing", "S"), ["split"])
+        self.assertFalse(p.conflicts("next", "S"))
+        for fixed in ("Del", "Shift+Del", "L", "Shift+L"):
+            self.assertTrue(p.reserved("progression", fixed))
         self.assertEqual(p.conflicts("half", "Ctrl+Wheel"), ["whole"])
         self.dialog.search.setText("Half step up")
         self.dialog._assign("Ctrl+O")
@@ -102,9 +108,51 @@ class ShortcutTests(unittest.TestCase):
         self.assertIsNone(p.wheel_action(wheel(mod.ControlModifier | mod.AltModifier), "pitch"))
         for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             event = QKeyEvent(QEvent.Type.KeyPress, key, mod.KeypadModifier)
-            self.assertEqual(p.key_action(event, "variant"), "chord")
+            self.assertEqual(p.key_action(event, "preview"), "chord")
         dotted = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, mod.KeypadModifier | mod.ShiftModifier)
         self.assertIsNone(p.key_action(dotted, "rhythm"))
+
+    def test_suggestion_shortcuts_and_protection(self):
+        mods, key = Qt.KeyboardModifier, Qt.Key
+
+        def command(mode, k, modifiers=mods.NoModifier):
+            return self.original.key_action(QKeyEvent(QEvent.Type.KeyPress, k, modifiers), mode)
+
+        for k, modifier, action in (
+            (key.Key_PageUp, mods.NoModifier, "previous"), (key.Key_PageDown, mods.NoModifier, "next"),
+            (key.Key_Return, mods.ControlModifier, "accept"), (key.Key_Backspace, mods.ControlModifier, "reject"),
+        ):
+            self.assertEqual(command("preview", k, modifier), action)
+            self.assertIsNone(command("pitch", k, modifier))
+        self.assertEqual(command("preview", key.Key_F7), "check")
+        self.assertEqual(command("preview", key.Key_3, mods.ControlModifier), "voice_T")
+        for k, modifier in ((key.Key_Up, mods.ControlModifier), (key.Key_T, mods.NoModifier),
+                            (key.Key_P, mods.NoModifier), (key.Key_H, mods.ControlModifier)):
+            self.assertIsNone(command("preview", k, modifier))
+        for mode in ("pitch", "form", "rhythm"):
+            self.assertEqual(command(mode, key.Key_P), "progression")
+            self.assertEqual(command(mode, key.Key_Up, mods.ControlModifier), "whole_up")
+            self.assertEqual(command(mode, key.Key_Up, mods.AltModifier), "half_up")
+            self.assertEqual(command(mode, key.Key_H, mods.ControlModifier | mods.ShiftModifier), "gaps")
+
+    def test_upgrade_prefers_saved_bindings_to_new_defaults(self):
+        # A v0.2 profile might already use F7. It must not activate two commands.
+        self.store.setValue(STORAGE_KEY, json.dumps({
+            "keys": {"half_up": "F7", "half_down": "L", "voicing": "S", "chord": ""},
+            "feedback": "chord", "wheels": {"scale": "Shift+Wheel"},
+        }))
+        restored = Shortcuts.load(self.store)
+        self.assertEqual(restored.keys["half_up"], "F7")
+        self.assertEqual(restored.keys["check"], "")
+        self.assertEqual(restored.keys["half_down"], "Alt+Down")
+        self.assertEqual(restored.keys["chord"], "")
+        self.assertEqual(restored.keys["voicing"], "S")
+        self.assertEqual(restored.keys["split"], "")
+        self.assertEqual(restored.wheels["scale"], "Shift+Wheel")
+        self.assertEqual(restored.feedback, "chord")
+        self.assertEqual(restored.keys["accept"], "Ctrl+Enter")
+        restored.save(self.store)
+        self.assertEqual(Shortcuts.load(self.store), restored)
 
 
 if __name__ == "__main__":

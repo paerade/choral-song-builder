@@ -16,10 +16,10 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
-from .model import PPQ, VOICES
+from .model import VOICES, sections
 from .performance import (
-    GREAT_PEDAL, INTRODUCTIONS, PRESETS, VOICE_NAMES, compile_arrangement, compile_audition,
-    compile_excerpt, write_midi,
+    GREAT_PEDAL, INTRODUCTIONS, MAX_REFRAINS, PRESETS, REFRAIN_INTRODUCTIONS, VOICE_NAMES, compass_misses,
+    compile_arrangement, compile_audition, compile_excerpt, write_midi,
 )
 
 
@@ -31,8 +31,7 @@ class _Synth:
                           + .08 * math.sin(6 * math.pi * i / 2048))) for i in range(2048))
 
     def __init__(self, performance, rate, channels, encoding):
-        seconds_per_tick = performance.us_per_quarter / (1_000_000 * PPQ)
-        to_frame = lambda tick: round(tick * seconds_per_tick * rate)
+        to_frame = lambda tick: round(performance.seconds_at(tick) * rate)
         self.events = []
         for note in performance.notes:
             first, last = to_frame(note.start), to_frame(note.end)
@@ -102,6 +101,7 @@ class Auditioner(QObject):
         self.synth = None
         self.pending = b""
         self._bytes_per_frame = 0
+        self._quiet = False
         self._preview = False
 
     @property
@@ -112,10 +112,10 @@ class Auditioner(QObject):
     def previewing(self):
         return self.playing and self._preview
 
-    def audition(self, project, variant, voice, tick, mode):
-        """Preview a note or vertical chord without changing the score or cursor."""
+    def audition(self, project, choice, voice, tick, mode):
+        """Preview a note or chord without moving the cursor or interrupting edits."""
         try:
-            performance = compile_audition(project, variant, voice, tick, mode)
+            performance = compile_audition(project, choice, voice, tick, mode)
         except ValueError as exc:
             self.preview_error.emit(str(exc))
             return False
@@ -126,18 +126,21 @@ class Auditioner(QObject):
         self.play_performance(performance, preview=True)
         return self.previewing
 
-    def play(self, project, variant=None, start=0, end=None):
+    def play(self, project, choice=None, start=0, end=None):
+        """Play a harmonization, its name or four ready-made tracks; None plays the melody alone."""
         try:
-            performance = compile_excerpt(project, variant, start, end)
+            performance = compile_excerpt(project, choice, start, end)
         except ValueError as exc:
             self.stop()
             self.error.emit(str(exc))
             return
         self.play_performance(performance)
 
-    def play_performance(self, performance, *, preview=False):
+    def play_performance(self, performance, quiet=False, *, preview=False):
+        """Send preview failures to the status line and suppress quiet failures."""
         self.stop()
-        self._preview = preview
+        self._quiet = quiet
+        self._preview = preview or quiet
         try:
             # Headless Linux sessions can lack PipeWire's required configuration.
             if sys.platform == "linux" and os.environ.get("QT_QPA_PLATFORM") in ("offscreen", "minimal"):
@@ -202,9 +205,11 @@ class Auditioner(QObject):
             self._fail(str(exc))
 
     def _fail(self, message):
+        quiet = self._quiet
         signal = self.preview_error if self._preview else self.error
         self.stop()
-        signal.emit(message or "Unable to start audio playback.")
+        if not quiet:
+            signal.emit(message or "Unable to start audio playback.")
 
     def stop(self):
         self.timer.stop()
@@ -214,13 +219,13 @@ class Auditioner(QObject):
             self.sink.deleteLater()
         self.sink = self.stream = self.synth = None
         self.pending = b""
-        self._preview = False
+        self._quiet = self._preview = False
         if was_active:
             self.finished.emit()
 
 
 class ArrangementDialog(QDialog):
-    """One introduction, an ordered list of stanzas and routing per voice."""
+    """One introduction, the stanzas in order with their refrains, and routing per voice."""
 
     def __init__(self, project, initial_folder, parent=None):
         super().__init__(parent)
@@ -228,13 +233,14 @@ class ArrangementDialog(QDialog):
         self.folder = Path(initial_folder) if initial_folder else Path.home()
         self.exported_path = None
         self.setWindowTitle("Arrange & export MIDI")
-        self.resize(665, 595)
+        self.resize(740, 620)
         self.player = Auditioner(self)
         settings = project.arrangement
-        self.revision = project.fingerprint()
-        variants = [name for name, item in project.variants.items() if item.source == self.revision]
-        self.default_variant = variants[0] if variants else None
-        self._choices = list(settings.get("stanzas") or [self.default_variant])
+        parts = sections(project)
+        self.has_refrain = parts["refrain"] is not None
+        # Until the user chooses otherwise, everything plays the harmonization on screen.
+        self.default_setting = project.active
+        self._rows = self._saved_rows(settings.get("stanzas"))
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
@@ -242,22 +248,41 @@ class ArrangementDialog(QDialog):
         form_layout = QFormLayout(form)
         self.intro = QComboBox()
         for key, label in INTRODUCTIONS.items():
-            self.intro.addItem(label, key)
-        self.intro.setCurrentIndex(max(0, self.intro.findData(settings.get("intro", "none"))))
-        self.intro_variant = self._variant_box(settings.get("intro_variant", self.default_variant))
+            if key != "written" or parts["introduction"] is not None:
+                self.intro.addItem(label, key)
+        if self.has_refrain:
+            for key, label in REFRAIN_INTRODUCTIONS.items():
+                self.intro.addItem(label, key)
+        # A written introduction is the natural choice until the user picks another.
+        fallback = "written" if parts["introduction"] is not None else "none"
+        selected = settings.get("intro", fallback)
+        if not self.has_refrain:
+            # Removing the refrain marker should not remove the introduction.
+            if selected == "stanza_refrain":
+                selected = "stanza"
+            elif selected == "last_score_phrase":
+                selected = "last_phrase"
+        self.intro.setCurrentIndex(max(0, self.intro.findData(selected)))
+        self.intro_setting = self._setting_box(settings.get("intro_setting", self.default_setting))
         self.count = QSpinBox()
         self.count.setRange(1, 99)
-        self.count.setValue(len(self._choices))
+        self.count.setValue(len(self._rows))
         form_layout.addRow("Introduction", self.intro)
-        form_layout.addRow("Introduction harmonization", self.intro_variant)
+        form_layout.addRow("Introduction harmonization", self.intro_setting)
         form_layout.addRow("Number of stanzas", self.count)
         layout.addWidget(form)
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Stanza", "Harmonization"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Stanza", "Harmonization", "Refrain after it", "Refrain harmonization"])
         self.table.verticalHeader().hide()
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        # The refrain columns only mean something when the score marks a refrain.
+        self.table.setColumnHidden(2, not self.has_refrain)
+        self.table.setColumnHidden(3, not self.has_refrain)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.setMinimumHeight(93)
@@ -289,7 +314,12 @@ class ArrangementDialog(QDialog):
         self._channel_change()
         layout.addWidget(routing)
 
-        self.status = QLabel("Stanzas play the full entered score, including any refrain.")
+        if self.has_refrain:
+            hint = ("Each row plays the stanza and then the refrain as many times as it says. "
+                    "Set a row to 0 to go straight on to the next stanza.")
+        else:
+            hint = "Each stanza plays the written stanza once."
+        self.status = QLabel(hint)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         buttons = QDialogButtonBox()
@@ -306,16 +336,34 @@ class ArrangementDialog(QDialog):
         layout.addWidget(buttons)
         self.finished.connect(lambda _: self.player.stop())
 
-    def _variant_box(self, selected):
+    def _saved_rows(self, saved):
+        """Stanza rows from the project. A bare harmonization name stands for a whole row."""
+        rows = []
+        for item in (saved if isinstance(saved, list) and saved else [self.default_setting]):
+            if isinstance(item, dict):
+                row = {"setting": item.get("setting"), "refrains": item.get("refrains", 1)}
+                if type(row["refrains"]) is not int:
+                    row["refrains"] = 1
+                if "refrain_setting" in item:
+                    row["refrain_setting"] = item["refrain_setting"]
+            else:
+                row = {"setting": item, "refrains": 1}
+            rows.append(row)
+        return rows
+
+    def _setting_box(self, selected, follows_stanza=None):
+        """Harmonization choices. For a refrain, the first entry follows the stanza's choice."""
         combo = QComboBox()
-        combo.addItem("Entered parts", None)
-        for name, variant in self.project.variants.items():
-            label = name if variant.source == self.revision else f"{name} (earlier revision)"
-            combo.addItem(label, name)
-            if variant.source != self.revision:
-                combo.model().item(combo.count() - 1).setEnabled(False)
-        if selected is None:
+        if follows_stanza is not None:
+            combo.addItem("Same as the stanza", None)
+        first = combo.count()
+        combo.addItem("Melody only", None)
+        for name in self.project.settings:
+            combo.addItem(name, name)
+        if follows_stanza:
             index = 0
+        elif selected is None:
+            index = first
         else:
             index = combo.findData(selected)
             if index < 0:
@@ -326,18 +374,36 @@ class ArrangementDialog(QDialog):
         return combo
 
     def _update_intro(self):
-        self.intro_variant.setEnabled(self.intro.currentData() != "none")
+        self.intro_setting.setEnabled(self.intro.currentData() != "none")
+
+    def _row(self, index):
+        row = {"setting": self.table.cellWidget(index, 1).currentData(),
+               "refrains": self.table.cellWidget(index, 2).value()}
+        refrain = self.table.cellWidget(index, 3)
+        if refrain.currentIndex() > 0:  # Entry 0 is "Same as the stanza".
+            row["refrain_setting"] = refrain.currentData()
+        return row
 
     def _update_stanzas(self):
         old_count = self.table.rowCount()
         for index in range(old_count):
-            self._choices[index] = self.table.cellWidget(index, 1).currentData()
+            self._rows[index] = self._row(index)
         count = self.count.value()
-        self._choices.extend([self.default_variant] * max(0, count - len(self._choices)))
+        while len(self._rows) < count:
+            self._rows.append({"setting": self.default_setting, "refrains": 1})
         self.table.setRowCount(count)
         for index in range(old_count, count):
+            row = self._rows[index]
             self.table.setItem(index, 0, QTableWidgetItem(f"Stanza {index + 1}"))
-            self.table.setCellWidget(index, 1, self._variant_box(self._choices[index]))
+            self.table.setCellWidget(index, 1, self._setting_box(row["setting"]))
+            times = QSpinBox()
+            times.setRange(0, MAX_REFRAINS)
+            times.setValue(row["refrains"])
+            times.setSuffix(" ×")
+            times.setAccessibleName(f"Refrains after stanza {index + 1}")
+            self.table.setCellWidget(index, 2, times)
+            self.table.setCellWidget(index, 3, self._setting_box(
+                row.get("refrain_setting"), follows_stanza="refrain_setting" not in row))
 
     def _apply_preset(self, name):
         if name in PRESETS:
@@ -355,8 +421,8 @@ class ArrangementDialog(QDialog):
         self.preset.blockSignals(False)
 
     def _settings(self):
-        return dict(intro=self.intro.currentData(), intro_variant=self.intro_variant.currentData(),
-                    stanzas=[self.table.cellWidget(row, 1).currentData() for row in range(self.table.rowCount())],
+        return dict(intro=self.intro.currentData(), intro_setting=self.intro_setting.currentData(),
+                    stanzas=[self._row(index) for index in range(self.table.rowCount())],
                     channels={voice: box.value() for voice, box in self.channel_boxes.items()})
 
     def _compile(self):
@@ -366,12 +432,21 @@ class ArrangementDialog(QDialog):
             QMessageBox.warning(self, "Check the arrangement", str(exc))
             return None
 
+    @staticmethod
+    def _compass_note(performance):
+        misses = compass_misses(performance)
+        if not misses:
+            return ""
+        return (f"{misses} note{'s lie' if misses != 1 else ' lies'} outside the organ's keys "
+                "(C2–C7 on the manuals, C2–G4 on the pedals) and will not sound.")
+
     def _preview(self):
         performance = self._compile()
         if performance is None:
             return
         self.player.stop()
-        self.status.setText(f"Playing arrangement · {performance.seconds:.1f} seconds")
+        self.status.setText(f"Playing arrangement · {performance.seconds:.1f} seconds. "
+                            + self._compass_note(performance))
         self.preview_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.player.play_performance(performance)
@@ -393,6 +468,12 @@ class ArrangementDialog(QDialog):
     def _export(self):
         performance = self._compile()
         if performance is None:
+            return
+        warning = self._compass_note(performance)
+        if warning and QMessageBox.question(
+                self, "Notes outside the organ's keys", warning + "\n\nExport anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.project.name).strip(". ") or "Hymn"
         path, _ = QFileDialog.getSaveFileName(self, "Export Standard MIDI File",
